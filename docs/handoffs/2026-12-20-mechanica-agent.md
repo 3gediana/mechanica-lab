@@ -1,0 +1,11 @@
+# Mechanica Agent handoff · 2026-12-20
+
+The classroom skiing improvement is frozen on the isolated candidate, not deployed. In actual Chromium the original exercise builds and plays once, the landing panel reports the same run's 75.02 m / 9.00 m / 1.50 s / 3.00 s, with no second explanation playback (historical second run about 15.6 s). Camera, stage and landing are classroom UX signals; the unrelated early-frozen camera numerical issue is not a project bottleneck.
+
+## Current work, not a release
+- The separate DBM Agent candidate is under `docs/evidence/dots62-agent-loop-20261220/isolated/`; don't mix independent experiments with the skiing freeze. DBM's product directory is not a Git checkout. This branch is a light text-only handoff; it does not carry the candidate source, exam records, screenshots or deployment output.
+- Real bug: after model repair returns an equivalent actionable plan, the old flow rebuilds and validates the same scene again. Keep hard question constraints and errors: equivalent no-op replies must not clear the original failure or trigger another rebuild, while genuine corrections keep the old validation path. Keep tool inputs and each turn's current objective, scene status, completed constraints and next allowed action explicit. Do not treat a changed given as a successful repair.
+- Require several repetitions per real exercise and several exercises. Historical response replay isolates product reliability and local latency; it does not measure live model variation. The offline baseline/candidate A/B is in progress; do not infer a p50/p95 or speedup from three pilot pairs.
+- For latency: browser end-to-end uses monotonic browser time. Separately record bounded server upstream API intervals on a monotonic server clock and merge their union before subtraction. Local parsing, orchestration, retries/backoff, tools, validation, render-ready and correction remain in local time. Avoid subtracting the browser fetch duration or mixing absolute clocks. Report paired metrics separately for normal cases and forced correctable/no-change/failed responses.
+
+No production changes, third-party requests, original artifacts or secrets are included in this handoff.
