@@ -1,0 +1,91 @@
+--- a/workbench.js
++++ b/workbench.js
+@@ -1,4 +1,4 @@
+-import {validateStaged,runStaged,example as stagedExample} from './engine/staged-track.mjs';
++import { stagedSupportPose, stagedPlatePose,validateStaged,runStaged,example as stagedExample} from './engine/staged-track.mjs';
+ import { sourceExplanation } from './engine/source-explanation.mjs';
+ // workbench.js — 工作台主体：文档状态机 + UI 接线
+ // 单一数据流：UI/Agent → 修改 doc → rebuild（编辑态）→ commit 历史 + 自动保存。
+@@ -11341,22 +11341,33 @@
+   if(i===S.spring.length-1){S.done=true;paused=true;updateSimbarStatic();}
+  }
+  const key=S.ids;
+- runtime.binds.get(key.incoming)?.mesh?.position.set(xa,ya,0);
++ const support=stagedSupportPose(xa,p.theta,q.lengths.height);
++ const incoming=runtime.binds.get(key.incoming)?.mesh;
++ if(incoming){incoming.position.set(xa,support.centerY,0);incoming.rotation.z=support.angle;}
+  runtime.binds.get(key.waiting)?.mesh?.position.set(xb,y,0);
+  const coil=runtime.binds.get(key.spring)?.mesh;
+  if(coil){
+-  const springEnd=p.gap+p.gap2+q.offset+.2+p.springRest,front=p.gap+p.gap2+q.offset+.2;
+-  const start=S.spring?xb+.2:front;
+-  coil.position.set((start+springEnd)/2,y,0);
++  const platePose=stagedPlatePose(xb,p.gap+p.gap2+q.offset,.2,p.springRest,!!S.spring);
++  coil.position.set((platePose.back+platePose.wall)/2,y,0);
+   coil.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),new THREE.Vector3(1,0,0));
+-  coil.scale.y=springEnd-start;
++  coil.scale.y=platePose.coilLength;
++  let plate=coil.getObjectByName('staged-pressure-plate');
++  if(!plate){
++   plate=new THREE.Mesh(new THREE.BoxGeometry(.53,1,.64),new THREE.MeshStandardMaterial({color:0x28454e,roughness:.65,metalness:.16}));
++   plate.name='staged-pressure-plate'; plate.castShadow=true; plate.receiveShadow=true;
++   coil.add(plate);
++  }
++  // Coil's local +Y follows world +X. Compensate inherited axial scaling so
++  // only the spring changes length, never the plate's visible thickness.
++  plate.scale.y=platePose.thickness/platePose.coilLength;
++  plate.position.y=-.5-.5*plate.scale.y;
+  }
+  const stage=t<q.t1?0:t<q.t2?1:t<q.t3?2:S.done?4:3;
+  if(S.events.at(-1)!==stage){
+   S.events.push(stage);
+   setParseStatus(['释放：粗坡动摩擦','入台：桌面光滑，B 仍静止','接触粘连：共速，弹簧尚未激活','触簧：原生 Rapier 弹簧激活','最大压缩：在首次转折处停止'][stage],false);
+  }
+- S.state={stage,xa,xb,ya,v,springActive:!!S.spring,t,compression:S.spring?xb-(p.gap+p.gap2+q.offset):0};
++ S.state={stage,xa,xb,ya,v,displayY:support.centerY,displayAngle:support.angle,springActive:!!S.spring,t,compression:S.spring?xb-(p.gap+p.gap2+q.offset):0};
+  viewport.markDirty();
+ }
+ async function buildStagedCanvas(contract,button){
+@@ -11378,7 +11389,8 @@
+  const L=q.lengths.horizontal, H=q.lengths.height;
+  if(!await add('ramp',{length:L,height:H,width:1.4},[-L/2,.6,0]))return;
+  if(!await add('table',{sx:6,sy:.15,sz:1.4},[3,.525,0]))return;
+- if(!await add('incoming',{sx:.4,sy:.36,sz:.55},[-L,.78+H,0]))return;
++ const atRest=stagedSupportPose(-L,q.p.theta,H);
++ if(!await add('incoming',{sx:.4,sy:.36,sz:.55},[-L,atRest.centerY,0],[0,0,atRest.angle]))return;
+  if(!await add('waiting',{sx:.4,sy:.36,sz:.55},[q.p.gap+q.offset,.78,0]))return;
+  if(!await add('spring',{restLength:q.p.springRest,stiffness:q.p.k,damping:0},[3,.78,0]))return;
+  if(!Object.values(ids).every(id=>runtime.binds.get(id)?.mesh))throw Error('原画布实体绑定不完整');
+--- a/staged-track.mjs
++++ b/staged-track.mjs
+@@ -39,3 +39,30 @@
+  return {p,a,v,u,t1,t2,t3,dt,lengths,offset,startSpring,
+   pxBefore:mi*v,pxAfter:(mi+mw)*u,energyBefore:.5*mi*v*v,energyAfter:.5*(mi+mw)*u*u};
+ }
++
++/** Visual support envelope only: does not alter the hybrid timeline or its spring world. */
++export function stagedSupportPose(x, theta, H, hw=.2, hh=.18, tableY=.6) {
++ const c=Math.cos(theta);
++ // Begin to rotate when the leading bottom corner reaches the seam.
++ const lead=hw*c-hh*Math.sin(theta);
++ const u=Math.max(0,Math.min(1,(x+lead)/(lead+hw)));
++ const angle=-theta*(1-u*u*(3-2*u));
++ const ca=Math.cos(angle),sa=Math.sin(angle);
++ const surface=px=>tableY+Math.max(0,Math.min(H,-px*Math.tan(theta)));
++ const corners=[];
++ let centerY=-Infinity;
++ for(const dx of [-hw,hw])for(const dy of [-hh,hh]){
++  const px=x+dx*ca-dy*sa, offsetY=dx*sa+dy*ca;
++  const required=surface(px)-offsetY;
++  corners.push({x:px,offsetY,surface:surface(px)});
++  centerY=Math.max(centerY,required);
++ }
++ return {angle,centerY,corners:corners.map(({x,offsetY,surface})=>({x,y:centerY+offsetY,surface}))};
++}
++
++// Negligible-mass guided plate, purely visual: front is the very same contact plane.
++export function stagedPlatePose(movingX, engageX, halfBody, rest, active, thickness=.08){
++ const front=active?movingX+halfBody:engageX+halfBody;
++ const back=front+thickness, wall=engageX+halfBody+rest;
++ return {front,back,wall,thickness,coilLength:wall-back};
++}

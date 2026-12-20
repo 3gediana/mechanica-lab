@@ -1,0 +1,159 @@
+--- a/src/workbench.js
++++ b/src/workbench.js
+@@ -1,3 +1,4 @@
++import {validateStaged,runStaged,example as stagedExample} from './engine/staged-track.mjs';
+ import { sourceExplanation } from './engine/source-explanation.mjs';
+ // workbench.js — 工作台主体：文档状态机 + UI 接线
+ // 单一数据流：UI/Agent → 修改 doc → rebuild（编辑态）→ commit 历史 + 自动保存。
+@@ -4352,7 +4353,8 @@
+   _beatDots.length = 0; _beatAcc.t = 0;   // FX-524：节拍点随重置清空
+   syncGizmoVisibility();
+   $('stage').classList.remove('running');
+-  rebuildAll();                    // 全量重建 = 回到文档初始态
++  rebuildAll();
++  if(stagedCanvas?.doc===doc){Object.assign(stagedCanvas,{t:0,spring:null,done:false,events:[]});stagedPaint(stagedCanvas);}                    // 全量重建 = 回到文档初始态
+   sound.ui('reset');
+   updateSimbarStatic();
+   renderVariantCompare();
+@@ -8644,6 +8646,8 @@
+       updateReplayFrameReadout();   // UI-567
+     }
+     viewport.markDirty();
++  } else if (stagedCanvas?.doc === doc && mode === 'run') {
++    if (!paused && !stagedCanvas.done) { stagedCanvas.t+=rawDt*stagedSpeed; stagedPaint(stagedCanvas); }
+   } else if (mode === 'run' && !paused) {
+     // FX-581/531：子弹时间缓动 + 伪景深（雾近距收紧 + vignette 随缓动进出）
+     {
+@@ -11322,8 +11326,80 @@
+ }
+ 
+ // 服务端解析结果采纳（图片/文字通道共用）：normalize → 渲染 → 变更预览
++let stagedCanvas=null;
++const stagedSpeed=.4;
++function stagedPaint(S) {
++ const q=S.motion,p=q.p,t=S.t, y=.78;
++ let xa=0,xb=p.gap+q.offset,ya=y,v=0;
++ if(t<q.t1){const d=.5*q.a*t*t;xa=(d-p.D)*Math.cos(p.theta);ya=y+(p.D-d)*Math.sin(p.theta);v=q.a*t;}
++ else if(t<q.t2){xa=(t-q.t1)*q.v;v=q.v;}
++ else if(t<q.t3){xa=p.gap+(t-q.t2)*q.u;xb=xa+q.offset;v=q.u;}
++ else {
++  if(!S.spring)S.spring=q.startSpring();
++  const i=Math.min(Math.floor((t-q.t3)/q.dt),S.spring.length-1),z=S.spring[i];
++  xa=p.gap+p.gap2+z.x;xb=xa+q.offset;v=z.v;
++  if(i===S.spring.length-1){S.done=true;paused=true;updateSimbarStatic();}
++ }
++ const key=S.ids;
++ runtime.binds.get(key.incoming)?.mesh?.position.set(xa,ya,0);
++ runtime.binds.get(key.waiting)?.mesh?.position.set(xb,y,0);
++ const coil=runtime.binds.get(key.spring)?.mesh;
++ if(coil){
++  const springEnd=p.gap+p.gap2+q.offset+.2+p.springRest,front=p.gap+p.gap2+q.offset+.2;
++  const start=S.spring?xb+.2:front;
++  coil.position.set((start+springEnd)/2,y,0);
++  coil.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),new THREE.Vector3(1,0,0));
++  coil.scale.y=springEnd-start;
++ }
++ const stage=t<q.t1?0:t<q.t2?1:t<q.t3?2:S.done?4:3;
++ if(S.events.at(-1)!==stage){
++  S.events.push(stage);
++  setParseStatus(['释放：粗坡动摩擦','入台：桌面光滑，B 仍静止','接触粘连：共速，弹簧尚未激活','触簧：原生 Rapier 弹簧激活','最大压缩：在首次转折处停止'][stage],false);
++ }
++ S.state={stage,xa,xb,ya,v,springActive:!!S.spring,t,compression:S.spring?xb-(p.gap+p.gap2+q.offset):0};
++ viewport.markDirty();
++}
++async function buildStagedCanvas(contract,button){
++ button.disabled=true;
++ const q=runStaged(RAPIER);
++ const d=createEmptyDoc('分段接触｜示意参数运行');
++ d.meta.source='agent';d.meta.origin='受管混合动作契约；计算使用明确自选示意参数';
++ d.meta.stagedContract=contract;d.meta.stagedExample=stagedExample;
++ d.gravity=-q.p.g;
++ applyDoc(d,'Agent：建立分段接触场景');
++ const ids={}, group=[];
++ const make=(role,params,pos,rot=[0,0,0])=>{
++  const m=contract.entities[role];
++  const labels={ramp:'粗斜坡',table:'光滑台面',incoming:'来块',waiting:'待撞块',spring:'延迟接通弹簧'};
++  const e=registry.createEntity(m.type,{name:labels[role]+' · '+m.id,source:'agent',params,physics:{body:'fixed',friction:role==='ramp'?q.p.mu:0},transform:{pos,rot}});
++  ids[role]=e.id;addEntity(d,e);group.push(role);
++ };
++ const add=async(...a)=>{if(doc!==d)return false;make(...a);rebuildAll();await new Promise(r=>setTimeout(r,130));return doc===d;};
++ const L=q.lengths.horizontal, H=q.lengths.height;
++ if(!await add('ramp',{length:L,height:H,width:1.4},[-L/2,.6,0]))return;
++ if(!await add('table',{sx:6,sy:.15,sz:1.4},[3,.525,0]))return;
++ if(!await add('incoming',{sx:.4,sy:.36,sz:.55},[-L,.78+H,0]))return;
++ if(!await add('waiting',{sx:.4,sy:.36,sz:.55},[q.p.gap+q.offset,.78,0]))return;
++ if(!await add('spring',{restLength:q.p.springRest,stiffness:q.p.k,damping:0},[3,.78,0]))return;
++ if(!Object.values(ids).every(id=>runtime.binds.get(id)?.mesh))throw Error('原画布实体绑定不完整');
++ stagedCanvas={doc:d,ids,group,motion:q,t:0,spring:null,done:false,events:[]};
++ stagedPaint(stagedCanvas);
++ viewport.flyToPose([2.8,3.6,6.2],[2,.7,0]);
++ commitChange('Agent：确认分段装置的实体与运行契约');
++ setParseStatus('原画布已建 5 个实体；使用独立标明的示意参数。点播放：坡面／入台／粘连为解析动作，触簧后切 Rapier。',false);
++}
++function stageReview(out){
++ let C;try{C=validateStaged(out.parse.stagedTrack);}catch(e){rejectUnbuildablePlan(e.message);return false;}
++ const button=document.createElement('button');button.type='button';button.id='btnStagedCanvas';button.className='hot';button.textContent='确认在原画布建场（示意参数）';
++ button.onclick=()=>buildStagedCanvas(C,button).catch(e=>setParseStatus('分段执行器失败：'+e.message,true));
++ setAgentStage('parsed','分段动作已校验');
++ setParseStatus('原题符号：'+Object.values(C.symbols).join('、')+'。未知项不回填；示意运行使用固定自选参数，不作题目唯一数值。',false);
++ $('parseStatus').append(document.createElement('br'),button);
++ return false;
++}
+ function adoptServerParse(out, questionImage = null) {
+   clearQuestionEvidence();
++  if (out?.parse && Object.hasOwn(out.parse, "stagedTrack")) return stageReview(out);
+   const n = normalizeParse(out.parse);
+   if (!n.ok) {
+     // 阶段必须流转到出错：否则徽标永远停在「解析中」（噪声图/模型输出无实体实测卡死 150s+）
+@@ -15351,6 +15427,7 @@
+ 
+ // ============ Agent / 自动化只读接口（白名单操作的编程入口，P1 复用） ============
+ window.MECH = {
++  stagedTrackState: () => stagedCanvas?.doc===doc ? {ids:{...stagedCanvas.ids}, events:[...stagedCanvas.events], build:[...stagedCanvas.group], state:{...stagedCanvas.state}, positions:Object.fromEntries(Object.entries(stagedCanvas.ids).map(([role,id])=>[role,runtime.binds.get(id)?.mesh?.position.toArray()])), diagnostics:{pxBefore:stagedCanvas.motion.pxBefore,pxAfter:stagedCanvas.motion.pxAfter,energyBefore:stagedCanvas.motion.energyBefore,energyAfter:stagedCanvas.motion.energyAfter}} : null,
+   ready: () => appReady,
+   doc: () => cloneDoc(doc),
+   presetId: () => currentPresetId,
+--- /dev/null
++++ b/src/engine/staged-track.mjs
+@@ -0,0 +1,41 @@
++// Bounded contract: planar straight ramp, smooth table, one stick contact, one spring.
++const pairs=[['exit-ramp','ramp','incoming'],['stick','incoming','waiting'],['activate-spring','waiting','spring']];
++export function validateStaged(raw) {
++ const kinds={ramp:'ramp',table:'ground',incoming:'box',waiting:'box',spring:'spring'};
++ const symbols=['mIncoming','mWaiting','theta','D','muRamp','k','xCompression'];
++ if(raw?.kind!=='staged-track@1'||!Array.isArray(raw.entities)||raw.entities.length!==5||!Array.isArray(raw.actions)||raw.actions.length!==3)
++  throw Error('需要 5 个明确对象和 3 个严格有序触发');
++ const entities={};const ids=new Set;
++ for(const e of raw.entities){
++  if(!e||!Object.hasOwn(kinds,e.role)||entities[e.role]||e.type!==kinds[e.role]||typeof e.id!=='string'||!/^[a-z0-9_-]{1,30}$/i.test(e.id)||ids.has(e.id))throw Error('实体角色、组件类型或 ID 无效');
++  if(typeof e.evidence!=='string'||!e.evidence.trim()||e.evidence.length>250)throw Error('实体缺题意依据');
++  ids.add(e.id);entities[e.role]={id:e.id,type:e.type,evidence:e.evidence};
++ }
++ if(raw.regions?.ramp!=='kinetic-friction'||raw.regions?.table!=='smooth'||raw.initial?.incoming!=='rest-on-ramp'||raw.initial?.waiting!=='rest-on-table')throw Error('摩擦必须只在斜坡，两块须由静止出发');
++ const actions=pairs.map(([kind,a,b],i)=>{const v=raw.actions[i];if(v?.kind!==kind||v.from!==entities[a].id||v.to!==entities[b].id||typeof v.evidence!=='string'||!v.evidence.trim()||v.evidence.length>250)throw Error('事件顺序或对象 ID 不匹配');return {kind,from:v.from,to:v.to,evidence:v.evidence};});
++ if(!raw.symbols||Object.keys(raw.symbols).length!==symbols.length||!symbols.every(k=>typeof raw.symbols[k]==='string'&&raw.symbols[k].length<=32&&raw.symbols[k].trim()))throw Error('原题符号不齐，不补数');
++ return {entities,actions,symbols:{...raw.symbols}};
++}
++// Explicit user opt-in example values; independent of symbolic input fields.
++export const example=Object.freeze({m:1,mi:2,mw:1,D:1,theta:Math.PI/6,g:9.8,mu:.15,k:27,gap:1,gap2:.8,springRest:3});
++export function runStaged(R,p=example){
++ const {mi,mw,D,theta,g,mu,k,gap,gap2,springRest}=p,dt=1/480;
++ const a=g*(Math.sin(theta)-mu*Math.cos(theta));if(!(a>0))throw Error('示意条件下不会沿题设方向入台');
++ const v=Math.sqrt(2*a*D),u=mi*v/(mi+mw),t1=v/a,t2=t1+gap/v,t3=t2+gap2/u;
++ // This world is created only when a running timeline reaches the spring.
++ function startSpring(){
++  const world=new R.World({x:0,y:0,z:0});world.timestep=dt;
++  const mover=world.createRigidBody(R.RigidBodyDesc.dynamic().setLinvel(u,0,0).setAdditionalMass(mi+mw).setCanSleep(false));
++  const anchor=world.createRigidBody(R.RigidBodyDesc.fixed().setTranslation(springRest,0,0));
++  const zero={x:0,y:0,z:0};
++  const joint=world.createImpulseJoint(R.JointData.spring(springRest,k,0,zero,zero),mover,anchor,true);
++  if(!joint)throw Error('Rapier 拒绝建弹簧关节');
++  const samples=[{x:0,v:u}], n=Math.ceil(Math.PI/2/Math.sqrt(k/(mi+mw))/dt*2);
++  for(let i=1;i<=n;i++){world.step();const z={x:mover.translation().x,v:mover.linvel().x};samples.push(z);if(z.v<=0)break;}
++  world.free();if(samples.at(-1).v>0)throw Error('未采到第一次压缩极值');
++  return samples;
++ }
++ const lengths={horizontal:D*Math.cos(theta),height:D*Math.sin(theta)}, offset=.4;
++ return {p,a,v,u,t1,t2,t3,dt,lengths,offset,startSpring,
++  pxBefore:mi*v,pxAfter:(mi+mw)*u,energyBefore:.5*mi*v*v,energyAfter:.5*(mi+mw)*u*u};
++}

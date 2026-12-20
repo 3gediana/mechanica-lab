@@ -1,0 +1,171 @@
+--- prior/src/workbench.js
++++ candidate/src/workbench.js
+@@ -12407,6 +12407,10 @@
+   // apply→verify 不重跑→多烧一轮）。锁只挡用户双击。
+   if (applyAgentBusy && !agentPatchBusy) { toast('正在建场，请等这一批完成'); return; }
+   if (!agentPlan) { toast('没有可用的解析结果'); return; }
++  if (agentPlan.emFamily === 'magneticMirror' && !agentStandalone && doc.entities.length) {
++    setParseStatus('磁镜不能与现有场景混合；请勾选“独立新题”确认替换，或先打开空画布。', true);
++    return;
++  }
+   const preview = planToOverrides(agentPlan);
+   const chosen = agentChanges.filter(c => c.type === 'entity');
+   if (agentStandalone && !chosen.some(c => !c.skipped)) {
+--- prior/tools/serve.py
++++ candidate/tools/serve.py
+@@ -502,11 +502,16 @@
+     }], temperature=0.05, vision=True, max_tokens=5000, endpoint_kind="parse-image")
+ 
+ 
++MIRROR_TEXT_PROMPT = """
++文字 Agent 也允许独立的 emFamily=magneticMirror（不是预置名 magneticMirrorLab）。
++只有题面完整给定沿 x 的连续二次磁瓶 B0、曲率 k、有限盒中心和半尺寸、单粒子 q/m/初位置/初速度，且无外电场/约束/重力时，才给两个实体。field.params={schema:1,field:"magnetic",vector:[B0,0,0],enabled:true,bounds:{shape:"box",center:[x,y,z],halfExtents:[hx,hy,hz]},profile:{schema:1,kind:"quadraticMagneticBottleX",curvatureK:k}}。sphere.given.position/velocity 为实际题给向量，sphere.physics 写 body:"dynamic",gravityScale:0,linDamping:0,charge:{schema:1,q,mass},integrator:{schema:1,kind:"boris",substeps:64}；全场 gravity:0。题给不足就标未知，不取固定预设数据。不能用此类型表示磁圈、回旋加速器、磁透镜或双区质谱仪；不要返回 preset/presetId/presetKey/loadPreset。
++"""
++
+ def call_step_text(text):
+     """文字要求通道（混合搭建）：题目文字或搭建要求，同一 schema 输出。"""
+     return call_step_messages([{
+         "role": "user",
+-        "content": PARSE_PROMPT.replace("你是大学物理题解析器。看图中的物理题", "你是大学物理题解析器。根据以下文字描述的物理题") + staged_track_prompt() + pulley_prompt() + "\n\n题目/搭建要求（文字输入）：\n" + text,
++        "content": PARSE_PROMPT.replace("你是大学物理题解析器。看图中的物理题", "你是大学物理题解析器。根据以下文字描述的物理题") + staged_track_prompt() + pulley_prompt() + MIRROR_TEXT_PROMPT + "\n\n题目/搭建要求（文字输入）：\n" + text,
+     }], temperature=0.05, vision=False, max_tokens=4500, endpoint_kind="parse-text")
+ 
+ 
+@@ -720,6 +725,12 @@
+                     self._json(413, {"ok": False, "error": "文字过长（上限 4000 字符）"})
+                     return
+                 parse = call_step_text(text)
++                if isinstance(parse, dict) and any(k in parse for k in ("preset", "presetId", "presetKey", "loadPreset")):
++                    resp = {"ok": False, "error": "Agent 不接受旧预置键，请返回实体与物理关系", "retryable": False}
++                    _attach_meta_fields(resp, parse.get("_meta", {}))
++                    self._json(422, resp)
++                    return
++
+                 if isinstance(parse, dict) and "tabletopPulley" in parse:
+                     try:
+                         if "stagedTrack" in parse or parse.get("kind") == "atwood" or parse.get("joint") or parse.get("attaches"):
+--- prior/src/engine/parse-schema.js
++++ candidate/src/engine/parse-schema.js
+@@ -11,7 +11,7 @@
+   defaultSubstepsForKind,
+ } from './physics-interface.js';
+ import { normalizeTimeFieldSpec, timeFieldPeakVector, timeVec3 } from './em-time-field.js';
+-import { validateMagneticBottleDefinition } from './em-magnetic-bottle.js';
++import { validateMagneticBottleDefinition, MAGNETIC_BOTTLE_KIND, assessMagneticMirrorLayout } from './em-magnetic-bottle.js';
+ import { PARALLEL_PLATE_CAPACITOR_KIND, validateParallelPlateCapacitorDefinition, deriveParallelPlateCapacitor, normalizeParallelPlateCapacitorProfile } from './em-capacitor.js';
+ import { POINT_CHARGE_KIND, validatePointChargeDefinition, normalizePointChargeProfile } from './em-point-charge.js';
+ 
+@@ -897,10 +897,11 @@
+ 
+ // raw = 服务端/fixture 返回的解析 JSON → {ok, plan|errors}
+ // ---------- R10/O-007 电磁 Agent 建场语义守门 ----------
+-// 目前只承诺一个可端到端验证的自动题族：共盒匀强 E/B 速度选择器。
+-// 其它电磁装置（D 形盒回旋、磁镜/磁瓶、质谱等）runtime/preset 可以演示，但 Agent 题面
+-// 自动建场尚未闭环验证——这里宁可写 uncertain/unknowns，绝不允许 prompt 或布局假装全能。
++// 独立审核每个 Agent 电磁族，手动预置不是自动建场授权。
+ const EM_FAMILY_CANON = Object.freeze({
++  magneticMirror: 'magneticMirror',
++  'magnetic-mirror': 'magneticMirror',
++  magneticmirror: 'magneticMirror',
+   velocitySelector: 'velocitySelector',
+   'velocity-selector': 'velocitySelector',
+   velocityselector: 'velocitySelector',
+@@ -947,6 +948,36 @@
+     else addUncertain(msg.slice(0, 100));
+   };
+ 
++  if (plan.emFamily === 'magneticMirror') {
++    const f=fields[0], ion=charged[0], p=f?.params;
++    if (/回旋加速器|cyclotron|D\s*形盒|质谱|mass\s*spectrometer|电磁感应|inductor|电感/i.test(emText)) {
++      hard('非磁镜题意，不能改贴磁镜类型');return;
++    }
++    if (!plan.mirrorExplicit || plan.symbolic || plan.gravity !== 0 || plan.entities.length !== 2 ||
++        fields.length !== 1 || charged.length !== 1 || ion.type !== 'sphere' ||
++        plan.joint || plan.attaches?.length || plan.removals?.length) {
++      hard('磁镜须完整给定一个纯磁场场盒和无重力自由粒子，不使用预置、约束或替换场景名');return;
++    }
++    if (p?.field !== 'magnetic' || p.enabled !== true || p.time || p.profile?.kind !== MAGNETIC_BOTTLE_KIND ||
++        !(p.profile.curvatureK > 0) || ion.physics?.integrator?.kind !== 'boris' ||
++        ion.physics?.loads?.length || ion.physics?.force || ion.given.force || ion.given.forceDuration ||
++        ion.physics?.gravityScale !== 0 || ion.physics?.linDamping !== 0 ||
++        !(Math.abs(ion.given.velocity?.[0]) > 1e-6)) {
++      hard('磁镜需要启用的连续二次磁瓶及带轴向速度的无阻尼 Boris 粒子（不能拿匀强场代替）');return;
++    }
++    if (!emVec(p.vector) || !emVec(p.bounds?.center) || !emVec(p.bounds?.halfExtents) ||
++        validateMagneticBottleDefinition(p.profile,{fieldKind:p.field,vector:p.vector,bounds:p.bounds}).errors.length ||
++        !emVec(ion.given.position) || !emVec(ion.given.velocity)) {
++      hard('磁镜参数发生非法编辑或超出原生连续场范围');return;
++    }
++    const layoutDoc={entities:[
++      {type:'field',params:p,transform:{pos:[...p.bounds.center]}},
++      {type:'sphere',physics:{...ion.physics,body:'dynamic',linvel:ion.given.velocity},transform:{pos:ion.given.position}}
++    ]};
++    const check=assessMagneticMirrorLayout(layoutDoc);
++    if(check.issues.length) hard('磁镜参数不合法：'+check.issues.join('；'));
++    return;
++  }
+   if (plan.emFamily && plan.emFamily !== 'velocitySelector' && plan.emFamily !== 'massSpectrometer' && plan.emFamily !== 'doubleRodEM') {
+     const msg = `当前自动建场仅支持速度选择器与质谱仪；该电磁装置结构暂不支持，已按不支持诚实标记`;
+     plan.unsupportedAutoBuild = msg;
+@@ -1203,6 +1234,9 @@
+ export function normalizeParse(raw) {
+   const errors = [];
+   if (!raw || typeof raw !== 'object') return { ok: false, errors: ['解析结果不是对象'] };
++  if (['preset','presetId','presetKey','loadPreset'].some(k=>Object.hasOwn(raw,k))) {
++    return {ok:false,errors:['Agent 不接受旧预置键，请返回场景实体和物理关系']};
++  }
+   const entities = [];
+   const droppedNotes = [];
+   const missingParts = [];
+@@ -1441,7 +1475,7 @@
+   // 解析成 gravity=0（失重）——建场后物体不运动，教学演示直接报废。0 视为无效值
+   // （报错+不生成重力变更）；确需零重力场景请手动改环境卡。
+   let gravityRaw = raw.gravity;
+-  if (gravityRaw === 0) {
++  if (gravityRaw === 0 && canonEmFamily(raw.emFamily) !== "magneticMirror") {
+     errors.push('gravity=0 已忽略（解析题目需要在重力场中；零重力场景请在环境卡手动设置）');
+     gravityRaw = null;
+   }
+@@ -1745,7 +1779,7 @@
+     emFamily,
+     questionType: str(raw.questionType, '未知题型'),
+     goal: str(raw.goal, ''),
+-    gravity: num(gravityRaw, [0.01, 50]),
++    gravity: gravityRaw === 0 ? 0 : num(gravityRaw, [0.01, 50]),
+     G: num(raw.G, [1e-14, 1e6]),            // 场景引力常数（天体题给；null=保持 doc 现值）
+     // AG-526：负清单词(碰撞/动量/平抛…)映射 '' 走通用路径——须用 has 检查,'' 是 falsy 会掉进 || fallback
+     kind: (Object.prototype.hasOwnProperty.call(KIND_MAP, str(raw.kind, '')) ? KIND_MAP[str(raw.kind, '')] : str(raw.kind, '')),
+@@ -1838,6 +1872,20 @@
+       plan.assumptions = [...plan.assumptions, '按题面光滑语义注入摩擦=0（客户端推断，可在评审中修改）'].slice(0, 8);
+     }
+   }
++  if (plan.emFamily === 'magneticMirror') {
++    const exactVector=x=>Array.isArray(x)&&x.length===3&&x.every(Number.isFinite);
++    const rr=Array.isArray(raw.entities)?raw.entities:[];
++    const f=rr.find(e=>e?.type==='field'), b=rr.find(e=>e?.type==='sphere');
++    const p=f?.params;
++    plan.mirrorExplicit=raw.gravity===0&&rr.length===2&&p?.enabled===true&&
++      exactVector(p.vector)&&exactVector(p.bounds?.center)&&exactVector(p.bounds?.halfExtents)&&
++      p.bounds?.shape==='box'&&p.profile?.schema===1&&p.profile?.kind===MAGNETIC_BOTTLE_KIND&&
++      Number.isFinite(p.profile?.curvatureK)&&exactVector(b?.given?.position)&&exactVector(b?.given?.velocity)&&
++      b.physics?.charge?.schema===1&&Number.isFinite(b.physics?.charge?.q)&&Number.isFinite(b.physics?.charge?.mass)&&
++      b.physics?.integrator?.schema===1&&b.physics?.integrator?.kind==='boris'&&Number.isInteger(b.physics?.integrator?.substeps)&&
++      b.physics?.body==='dynamic'&&b.physics?.gravityScale===0&&b.physics?.linDamping===0&&
++      raw.joint==null&&(!Array.isArray(raw.attaches)||!raw.attaches.length)&&(!Array.isArray(raw.removals)||!raw.removals.length);
++  }
+   validateElectromagneticPlanSpec(plan, errors);
+   if (missingParts.length) plan.unsupportedAutoBuild ||= `请补充${[...new Set(missingParts)].join('、')}，无法完整建场`;
+   if (plan.unsupportedAutoBuild) plan.readiness = 'blocked';
+@@ -3602,6 +3650,12 @@
+ // 深拷贝挂回 override.physics。field 区域没有 legacy 布局语义，作为 body:'none' 数据实体透传。
+ export function planToOverrides(plan) {
+   if (plan.unsupportedAutoBuild || refreshMotion(plan)) return [];
++  if (plan.emFamily === 'magneticMirror') {
++    // The original review keeps editable inputs. Recheck layout after edits, before constructing.
++    const reviewed={...plan};
++    validateElectromagneticPlanSpec(reviewed,[]);
++    if(reviewed.unsupportedAutoBuild)return [];
++  }
+   if (plan.motion === 'projectileToSlope') return slopeLayout(plan);
+   if (plan.sliding) return slidingLayout(plan);
+   return attachPhysicsInterfaceOverrides(plan, planToOverridesCore(plan));

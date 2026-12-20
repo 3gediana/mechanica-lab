@@ -1,0 +1,171 @@
+--- a/src/engine/agent-verify.js
++++ b/src/engine/agent-verify.js
+@@ -3,6 +3,7 @@
+ // 这里只做判定。findings 统一形状 {sev:'ok'|'warn'|'error', cat, item, msg, repair?}。
+ // repair: 'lift'=抬出嵌入 | 'restore'=回到题给位置 | 'onramp'=重算坡面落点。
+ import { ballOnRamp, pointOnRampAtDistance } from './parse-schema.js';
++import { assessHelicalLayout } from './em-helical.js';
+ 
+ // 斜面 override 参数 → ballOnRamp 需要的坡面几何（registry length=底边、height=高）
+ export function rampGeomFromParams(params) {
+@@ -662,6 +663,25 @@
+     add('ok', '电磁·结构', '双杆电磁感应', `匀强磁场 B=${_emnorm(Bv).toFixed(2)} T + 平行导轨间距 L=${L} m + 回路总电阻 R=${R} Ω + 双杆（${r1.name} / ${r2.name}）耦合链路完整`);
+     return F;
+   }
++  if (ctx.plan?.emFamily === 'uniformMagneticHelix') {
++    const ion=charged[0], mag=bfs[0];
++    if (items.length!==2 || fields.length!==1 || bfs.length!==1 || charged.length!==1 || ion.type!=='sphere' ||
++        mag.params?.profile || mag.params?.time || ion.physics?.integrator?.kind!=='boris' ||
++        ion.physics?.gravityScale!==0 || ion.physics?.linDamping!==0) {
++      add('error','电磁·结构','匀强磁场螺旋','需要一个实际启用的匀强 B 盒及一个无重力、无阻尼自由 Boris 粒子');
++      return F;
++    }
++    const result=assessHelicalLayout({entities:[
++      {type:'field',params:mag.params,transform:{pos:mag.pos}},
++      {type:'sphere',physics:ion.physics,transform:{pos:ion.pos}}
++    ]});
++    if (result.issues.length || Math.abs(result.layout?.vParallel??0)<=1e-6) {
++      add('error','电磁·结构','匀强磁场螺旋',result.issues.join('；')||'轴向速度为零，只能形成平面圆');
++      return F;
++    }
++    add('ok','电磁·结构','匀强磁场螺旋','原画布包含静态非零 B 盒与单自由带电粒子，轴向和横向速度皆非零；周期与半径交原轨迹理论对照');
++    return F;
++  }
+   const structural = efs.length && bfs.length && charged.length;
+   if (!structural) {
+     add('error', '电磁·结构', '速度选择器', `自动电磁题族需要匀强电场+匀强磁场+带电粒子共同成链（当前 E=${efs.length}/B=${bfs.length}/带电粒子=${charged.length}）；不得只用场组件存在感冒充建场成功`);
+--- a/src/engine/parse-schema.js
++++ b/src/engine/parse-schema.js
+@@ -1,3 +1,4 @@
++import { assessHelicalLayout } from './em-helical.js';
+ // parse-schema.js — 题图解析结果的客户端校验 / 规范化 / 建场计划
+ // 模型输出不可信：一切数值过范围检查，类型映射到 registry 组件 id；未给出的量不编造（标 默认/需确认）。
+ 
+@@ -899,6 +900,8 @@
+ // ---------- R10/O-007 电磁 Agent 建场语义守门 ----------
+ // 独立审核每个 Agent 电磁族，手动预置不是自动建场授权。
+ const EM_FAMILY_CANON = Object.freeze({
++  uniformMagneticHelix: 'uniformMagneticHelix',
++  uniformmagnetichelix: 'uniformMagneticHelix',
+   magneticMirror: 'magneticMirror',
+   'magnetic-mirror': 'magneticMirror',
+   magneticmirror: 'magneticMirror',
+@@ -948,6 +951,30 @@
+     else addUncertain(msg.slice(0, 100));
+   };
+ 
++  if (plan.emFamily === 'uniformMagneticHelix') {
++    if (plan.helixZeroField) { hard('磁场向量为零：磁力消失，保持匀速直线，不作为螺旋建场');return; }
++    const f=fields[0], ion=charged[0], p=f?.params;
++    if (/回旋加速器|cyclotron|D\s*形盒|质谱|mass\s*spectrometer|磁镜|磁瓶|magnetic\s+(mirror|bottle)|电磁感应/i.test(emText)) {
++      hard('该题意不能改贴匀强磁场螺旋类型');return;
++    }
++    if (!plan.helixExplicit || plan.symbolic || plan.gravity !== 0 || plan.entities.length !== 2 ||
++        fields.length !== 1 || charged.length !== 1 || ion.type !== 'sphere' ||
++        plan.joint || plan.attaches?.length || plan.removals?.length ||
++        p?.field !== 'magnetic' || p.enabled !== true || p.profile || p.time ||
++        !emVec(p.vector) || !emVec(p.bounds?.center) || !emVec(p.bounds?.halfExtents) || p.bounds.halfExtents.some(x=>!(x>0)) ||
++        !emVec(ion.given.velocity) || !emVec(ion.given.position) ||
++        ion.physics?.integrator?.kind !== 'boris' || ion.physics?.gravityScale !== 0 || ion.physics?.linDamping !== 0 ||
++        ion.physics?.loads?.length || ion.physics?.force || ion.given.force || ion.given.forceDuration) {
++      hard('仅支持一个有明确边界的静态匀强 B 场与一个无重力、无阻尼自由 Boris 粒子，不用预置或猜数');return;
++    }
++    const h=assessHelicalLayout({entities:[
++      {type:'field',params:p},
++      {type:'sphere',physics:{...ion.physics,body:'dynamic',linvel:ion.given.velocity},transform:{pos:ion.given.position}}
++    ]});
++    if (h.issues.length) hard('匀强场螺旋不建场：'+h.issues.join('；'));
++    else if (Math.abs(h.layout.vParallel)<=1e-6) hard('轴向速度为零，磁场轨迹是平面圆，不是螺旋');
++    return;
++  }
+   if (plan.emFamily === 'magneticMirror') {
+     const f=fields[0], ion=charged[0], p=f?.params;
+     if (/回旋加速器|cyclotron|D\s*形盒|质谱|mass\s*spectrometer|电磁感应|inductor|电感/i.test(emText)) {
+@@ -1475,7 +1502,7 @@
+   // 解析成 gravity=0（失重）——建场后物体不运动，教学演示直接报废。0 视为无效值
+   // （报错+不生成重力变更）；确需零重力场景请手动改环境卡。
+   let gravityRaw = raw.gravity;
+-  if (gravityRaw === 0 && canonEmFamily(raw.emFamily) !== "magneticMirror") {
++  if (gravityRaw === 0 && !["magneticMirror","uniformMagneticHelix"].includes(canonEmFamily(raw.emFamily))) {
+     errors.push('gravity=0 已忽略（解析题目需要在重力场中；零重力场景请在环境卡手动设置）');
+     gravityRaw = null;
+   }
+@@ -1886,6 +1913,19 @@
+       b.physics?.body==='dynamic'&&b.physics?.gravityScale===0&&b.physics?.linDamping===0&&
+       raw.joint==null&&(!Array.isArray(raw.attaches)||!raw.attaches.length)&&(!Array.isArray(raw.removals)||!raw.removals.length);
+   }
++  if (plan.emFamily === 'uniformMagneticHelix') {
++    const v=x=>Array.isArray(x)&&x.length===3&&x.every(Number.isFinite);
++    const rr=Array.isArray(raw.entities)?raw.entities:[];
++    const f=rr.find(e=>e?.type==='field'),b=rr.find(e=>e?.type==='sphere'),p=f?.params;
++    plan.helixZeroField=p?.field==='magnetic'&&v(p.vector)&&p.vector.every(x=>x===0);
++    plan.helixExplicit=raw.gravity===0&&rr.length===2&&p?.schema===1&&p.field==='magnetic'&&p.enabled===true&&
++      v(p.vector)&&v(p.bounds?.center)&&v(p.bounds?.halfExtents)&&p.bounds.shape==='box'&&
++      p.time==null&&p.profile==null&&v(b?.given?.position)&&v(b?.given?.velocity)&&
++      b.physics?.charge?.schema===1&&Number.isFinite(b.physics.charge.q)&&Number.isFinite(b.physics.charge.mass)&&
++      b.physics?.integrator?.schema===1&&b.physics.integrator.kind==='boris'&&Number.isInteger(b.physics.integrator.substeps)&&
++      b.physics?.body==='dynamic'&&b.physics?.gravityScale===0&&b.physics?.linDamping===0&&
++      raw.joint==null&&(!Array.isArray(raw.attaches)||!raw.attaches.length)&&(!Array.isArray(raw.removals)||!raw.removals.length);
++  }
+   validateElectromagneticPlanSpec(plan, errors);
+   if (missingParts.length) plan.unsupportedAutoBuild ||= `请补充${[...new Set(missingParts)].join('、')}，无法完整建场`;
+   if (plan.unsupportedAutoBuild) plan.readiness = 'blocked';
+@@ -3650,7 +3690,7 @@
+ // 深拷贝挂回 override.physics。field 区域没有 legacy 布局语义，作为 body:'none' 数据实体透传。
+ export function planToOverrides(plan) {
+   if (plan.unsupportedAutoBuild || refreshMotion(plan)) return [];
+-  if (plan.emFamily === 'magneticMirror') {
++  if (['magneticMirror','uniformMagneticHelix'].includes(plan.emFamily)) {
+     // The original review keeps editable inputs. Recheck layout after edits, before constructing.
+     const reviewed={...plan};
+     validateElectromagneticPlanSpec(reviewed,[]);
+@@ -3658,7 +3698,15 @@
+   }
+   if (plan.motion === 'projectileToSlope') return slopeLayout(plan);
+   if (plan.sliding) return slidingLayout(plan);
+-  return attachPhysicsInterfaceOverrides(plan, planToOverridesCore(plan));
++  const out=attachPhysicsInterfaceOverrides(plan, planToOverridesCore(plan));
++  if (plan.emFamily === 'uniformMagneticHelix') {
++    const ion=out.find(o=>o.type==='sphere');
++    if(!ion)return [];
++    // Generic mechanical overrides omit a custom gravity scale. For this
++    // guarded two-object family preserve the explicitly verified constraints.
++    Object.assign(ion.physics,{body:'dynamic',gravityScale:0,linDamping:0});
++  }
++  return out;
+ }
+ 
+ function attachPhysicsInterfaceOverrides(plan, out) {
+--- a/src/workbench.js
++++ b/src/workbench.js
+@@ -12407,8 +12407,8 @@
+   // apply→verify 不重跑→多烧一轮）。锁只挡用户双击。
+   if (applyAgentBusy && !agentPatchBusy) { toast('正在建场，请等这一批完成'); return; }
+   if (!agentPlan) { toast('没有可用的解析结果'); return; }
+-  if (agentPlan.emFamily === 'magneticMirror' && !agentStandalone && doc.entities.length) {
+-    setParseStatus('磁镜不能与现有场景混合；请勾选“独立新题”确认替换，或先打开空画布。', true);
++  if (['magneticMirror','uniformMagneticHelix'].includes(agentPlan.emFamily) && !agentStandalone && doc.entities.length) {
++    setParseStatus('纯磁场粒子题不能与现有场景混合；请勾选“独立新题”确认替换，或先打开空画布。', true);
+     return;
+   }
+   const preview = planToOverrides(agentPlan);
+--- a/tools/serve.py
++++ b/tools/serve.py
+@@ -507,11 +507,16 @@
+ 只有题面完整给定沿 x 的连续二次磁瓶 B0、曲率 k、有限盒中心和半尺寸、单粒子 q/m/初位置/初速度，且无外电场/约束/重力时，才给两个实体。field.params={schema:1,field:"magnetic",vector:[B0,0,0],enabled:true,bounds:{shape:"box",center:[x,y,z],halfExtents:[hx,hy,hz]},profile:{schema:1,kind:"quadraticMagneticBottleX",curvatureK:k}}。sphere.given.position/velocity 为实际题给向量，sphere.physics 写 body:"dynamic",gravityScale:0,linDamping:0,charge:{schema:1,q,mass},integrator:{schema:1,kind:"boris",substeps:64}；全场 gravity:0。题给不足就标未知，不取固定预设数据。不能用此类型表示磁圈、回旋加速器、磁透镜或双区质谱仪；不要返回 preset/presetId/presetKey/loadPreset。
+ """
+ 
++UNIFORM_HELIX_TEXT_PROMPT = '''
++若明确要求单个自由带电粒子在静态匀强 B 场中作三维螺旋，且题目给定了建场参数，或用户明确同意独立示意参数，才可给 emFamily=uniformMagneticHelix。仅给 field 与 sphere 两个实体。field.params 写 schema:1、field:"magnetic"、vector:[Bx,By,Bz] (T)、enabled:true、bounds:{shape:"box",center:[x,y,z],halfExtents:[hx,hy,hz]} (m)，不得给 time/profile。sphere.given 写 position (m) 和 velocity (m/s) 三分量；sphere.physics 写 body:"dynamic"、gravityScale:0、linDamping:0、charge:{schema:1,q,mass} （q 用 C，mass 用 kg）、integrator:{schema:1,kind:"boris",substeps:64}；全场 gravity:0。B非零且速度必须有平行与垂直分量。纯符号、缺参、零 B、纯圆、纯直线、附加 E/约束不得当作螺旋建场；不要把演示参数冒充原题数值或输出预置键。
++'''
++
++
+ def call_step_text(text):
+     """文字要求通道（混合搭建）：题目文字或搭建要求，同一 schema 输出。"""
+     return call_step_messages([{
+         "role": "user",
+-        "content": PARSE_PROMPT.replace("你是大学物理题解析器。看图中的物理题", "你是大学物理题解析器。根据以下文字描述的物理题") + staged_track_prompt() + pulley_prompt() + MIRROR_TEXT_PROMPT + "\n\n题目/搭建要求（文字输入）：\n" + text,
++        "content": PARSE_PROMPT.replace("你是大学物理题解析器。看图中的物理题", "你是大学物理题解析器。根据以下文字描述的物理题") + staged_track_prompt() + pulley_prompt() + MIRROR_TEXT_PROMPT + UNIFORM_HELIX_TEXT_PROMPT + "\n\n题目/搭建要求（文字输入）：\n" + text,
+     }], temperature=0.05, vision=False, max_tokens=4500, endpoint_kind="parse-text")
+ 
+ 

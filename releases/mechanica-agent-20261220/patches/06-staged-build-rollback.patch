@@ -1,0 +1,57 @@
+--- a/workbench.js
++++ b/workbench.js
+@@ -1090,7 +1090,7 @@
+   refreshAssumpPanel();
+   updateSimbarStatic();
+   updateConsbar();
+-  commitChange(label);
++  if (!opts.deferCommit) commitChange(label);
+   if (typeof activateSceneTutor === 'function') activateSceneTutor(doc, { silent: true });
+   if (typeof setupVariantPanel === 'function') setupVariantPanel();
+   if (typeof setupPoePanel === 'function') setupPoePanel(currentPresetId, doc);
+@@ -11378,7 +11378,11 @@
+  d.meta.source='agent';d.meta.origin='受管混合动作契约；计算使用明确自选示意参数';
+  d.meta.stagedContract=contract;d.meta.stagedExample=stagedExample;
+  d.gravity=-q.p.g;
+- applyDoc(d,'Agent：建立分段接触场景');
++ const prior={doc,preset:currentPresetId,staged:stagedCanvas,draft:$('agentTextReq')?.value,
++  selection:[...selectedIds],camera:viewport.camera.position.toArray(),target:viewport.controls.target.toArray()};
++ let row='准备';
++ try {
++ applyDoc(d,'Agent：建立分段接触场景',{deferCommit:true,preserveTutor:true});
+  const ids={}, group=[];
+  const make=(role,params,pos,rot=[0,0,0])=>{
+   const m=contract.entities[role];
+@@ -11386,7 +11390,13 @@
+   const e=registry.createEntity(m.type,{name:labels[role]+' · '+m.id,source:'agent',params,physics:{body:'fixed',friction:role==='ramp'?q.p.mu:0},transform:{pos,rot}});
+   ids[role]=e.id;addEntity(d,e);group.push(role);
+  };
+- const add=async(...a)=>{if(doc!==d)return false;make(...a);rebuildAll();await new Promise(r=>setTimeout(r,130));return doc===d;};
++ const add=async(...a)=>{
++  if(doc!==d)return false;
++  row=a[0];make(...a);rebuildAll();
++  if(!runtime.binds.get(ids[row])?.mesh)throw Error('组件未绑定：'+row);
++  if(row!=='spring') await new Promise(r=>setTimeout(r,130)); // pause only between visible actions
++  return doc===d;
++ };
+  const L=q.lengths.horizontal, H=q.lengths.height;
+  const visualL=L+STAGED_CREST_MARGIN, visualH=H+STAGED_CREST_MARGIN*Math.tan(q.p.theta);
+  if(!await add('ramp',{length:visualL,height:visualH,width:1.4},[-visualL/2,.6,0]))return;
+@@ -11401,6 +11411,17 @@
+  viewport.flyToPose([2.8,3.6,6.2],[2,.7,0]);
+  commitChange('Agent：确认分段装置的实体与运行契约');
+  setParseStatus('原画布已建 5 个实体；使用独立标明的示意参数。点播放：坡面／入台／粘连为解析动作，触簧后切 Rapier。',false);
++ } catch (e) {
++  if(doc!==d)return; // A user's new scene owns the screen; don't restore over it.
++  stagedCanvas=null;
++  applyDoc(prior.doc,'Agent：恢复建场前画布',{deferCommit:true,preserveTutor:true,presetId:prior.preset});
++  if(prior.staged?.doc===prior.doc){stagedCanvas=prior.staged;stagedPaint(stagedCanvas);}
++  if($('agentTextReq')&&prior.draft!=null)$('agentTextReq').value=prior.draft;
++  if(prior.selection.length){selectEntity(prior.selection[0]);for(const id of prior.selection.slice(1))selectEntity(id,true);}
++  viewport.snapToPose(prior.camera,prior.target);
++  setAgentStage('error','分段建场未通过，已恢复原画布');
++  setParseStatus('分段建场失败（'+row+'）：'+e.message+'；已恢复原画布。可重新提交题面。',true);
++ }
+ }
+ function stageReview(out){
+  let C;try{C=validateStaged(out.parse.stagedTrack);}catch(e){rejectUnbuildablePlan(e.message);return false;}

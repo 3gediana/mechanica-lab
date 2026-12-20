@@ -1,0 +1,32 @@
+--- a/workbench.js
++++ b/workbench.js
+@@ -11328,6 +11328,7 @@
+ // 服务端解析结果采纳（图片/文字通道共用）：normalize → 渲染 → 变更预览
+ let stagedCanvas=null;
+ const stagedSpeed=.4;
++const STAGED_CREST_MARGIN = .30; // upstream mount margin, not effective slide D
+ function stagedPaint(S) {
+  const q=S.motion,p=q.p,t=S.t, y=.78;
+  let xa=0,xb=p.gap+q.offset,ya=y,v=0;
+@@ -11341,7 +11342,7 @@
+   if(i===S.spring.length-1){S.done=true;paused=true;updateSimbarStatic();}
+  }
+  const key=S.ids;
+- const support=stagedSupportPose(xa,p.theta,q.lengths.height);
++ const support=stagedSupportPose(xa,p.theta,q.lengths.height+STAGED_CREST_MARGIN*Math.tan(p.theta));
+  const incoming=runtime.binds.get(key.incoming)?.mesh;
+  if(incoming){incoming.position.set(xa,support.centerY,0);incoming.rotation.z=support.angle;}
+  runtime.binds.get(key.waiting)?.mesh?.position.set(xb,y,0);
+@@ -11387,9 +11388,10 @@
+  };
+  const add=async(...a)=>{if(doc!==d)return false;make(...a);rebuildAll();await new Promise(r=>setTimeout(r,130));return doc===d;};
+  const L=q.lengths.horizontal, H=q.lengths.height;
+- if(!await add('ramp',{length:L,height:H,width:1.4},[-L/2,.6,0]))return;
++ const visualL=L+STAGED_CREST_MARGIN, visualH=H+STAGED_CREST_MARGIN*Math.tan(q.p.theta);
++ if(!await add('ramp',{length:visualL,height:visualH,width:1.4},[-visualL/2,.6,0]))return;
+  if(!await add('table',{sx:6,sy:.15,sz:1.4},[3,.525,0]))return;
+- const atRest=stagedSupportPose(-L,q.p.theta,H);
++ const atRest=stagedSupportPose(-L,q.p.theta,visualH);
+  if(!await add('incoming',{sx:.4,sy:.36,sz:.55},[-L,atRest.centerY,0],[0,0,atRest.angle]))return;
+  if(!await add('waiting',{sx:.4,sy:.36,sz:.55},[q.p.gap+q.offset,.78,0]))return;
+  if(!await add('spring',{restLength:q.p.springRest,stiffness:q.p.k,damping:0},[3,.78,0]))return;

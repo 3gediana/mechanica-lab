@@ -1,0 +1,203 @@
+--- a/src/workbench.js
++++ b/src/workbench.js
+@@ -1,3 +1,4 @@
++import { recoverVerifiedRamp, supportSignature } from './engine/verified-support-repair.mjs';
+ import { sourceExplanation } from './engine/source-explanation.mjs';
+ // workbench.js — 工作台主体：文档状态机 + UI 接线
+ // 单一数据流：UI/Agent → 修改 doc → rebuild（编辑态）→ commit 历史 + 自动保存。
+@@ -13265,6 +13266,97 @@
+ let agentPatchBusy = false;
+ let agentPatchRounds = 0;
+ let agentPatchTerminal = null;
++let lastGoodRampScene = null;
++let localSupportResult = null;
++function supportPlanSignature(plan) {
++  // Verification annotates the review object (e.g. runtime bookkeeping); only
++  // buildable overrides decide whether the accepted physical plan has changed.
++  return supportSignature(planToOverrides(structuredClone(plan)));
++}
++function rememberVerifiedSupport() {
++  if (agentPlan?.readiness === 'schematic' || !agentVerifyCtx?.items?.some(it=>it.type==='ramp'&&it.planIdx>=0)) return;
++  lastGoodRampScene={epoch:sceneEpoch,plan:agentPlan,planSig:supportPlanSignature(agentPlan),doc:structuredClone(doc)};
++}
++function offerVerifiedScene(healthy) {
++  if($('btnUseVerifiedSupportScene'))return;
++  const b=document.createElement('button');b.type='button';b.id='btnUseVerifiedSupportScene';
++  b.textContent='恢复上次通过自查的场景（替换，可撤销）';
++  b.onclick=()=>{
++    if(healthy!==lastGoodRampScene||healthy.epoch!==sceneEpoch||healthy.plan!==agentPlan||mode!=='edit')return;
++    applyDoc(structuredClone(healthy.doc),'恢复上次通过自查的场景');
++  };
++  // The parse input may be folded after build. Put recovery at the actual verification controls.
++  $('btnRerunVerify')?.parentElement?.append(b);
++}
++function hasCheckpointRampLoss() {
++  const h=lastGoodRampScene;
++  return h?.epoch===sceneEpoch&&h.plan===agentPlan&&mode==='edit'&&
++    agentVerifyCtx?.items?.some(it=>it.type==='ramp'&&it.planIdx>=0&&!getEntity(doc,it.id));
++}
++async function tryLocalVerifiedSupport(verifyAlive) {
++  const h=lastGoodRampScene, ctx=agentVerifyCtx;
++  if (!h || h.epoch!==sceneEpoch || h.plan!==agentPlan || mode!=='edit' ||
++      !ctx?.items?.some(it=>it.missingInDoc&&it.type==='ramp'&&it.planIdx>=0)) return false;
++  const editRevision=docEditRevision, doc0=doc;
++  const owns=()=>verifyAlive()&&doc===doc0&&docEditRevision===editRevision;
++  if (localSupportResult?.plan===agentPlan&&localSupportResult.revision===editRevision&&localSupportResult.epoch===sceneEpoch) return true;
++  const choice=h.planSig===supportPlanSignature(agentPlan)?recoverVerifiedRamp(h.doc,doc,ctx.items):null;
++  const begin=markAgentPerf();
++  const finish=(state,detail)=>{
++    localSupportResult={state,detail,epoch:sceneEpoch,revision:docEditRevision,plan:agentPlan};
++    recordAgentPerf('local-ramp-repair', begin,{state,detail});
++  };
++  if (!choice) {
++    finish('blocked','nonlocal-change');
++    setParseStatus('缺少已验证支撑，且当前装置还有别的改动；保留现场与上次通过自查的场景，不整场自动重建。',true);
++    offerVerifiedScene(h);
++    return true;
++  }
++  const priorState=agentVerifyState, targetSig=supportSignature(h.doc);
++  const {entity,index}=choice;
++  doc.entities.splice(index,0,entity);
++  const candidateSig=supportSignature(doc);
++  const restore=()=>{
++    if(!owns()||supportSignature(doc)!==candidateSig)return false;
++    const pos=doc.entities.findIndex(x=>x.id===entity.id);
++    if(pos<0)return false;
++    doc.entities.splice(pos,1);
++    rebuildAll();
++    refreshAgentVerifyCtxFromDoc(ctx);
++    agentVerifyState=priorState;
++    renderAgentVerify();
++    return true;
++  };
++  try {
++    rebuildAll();
++    const check=await runAgentVerifyInner(owns,{positionRepairs:false});
++    if(!owns())return true;
++    if(check&&agentVerifyState?.summary.error===0&&supportSignature(doc)===targetSig) {
++      commitChange('局部恢复必需斜坡（原 ID；已重跑自查）');
++      rememberVerifiedSupport();
++      finish('verified',entity.id);
++      setParseStatus('只恢复了斜坡原件，其余对象不动；复查通过，不重新询问模型。',false);
++      return true;
++    }
++    if(restore()){
++      finish('rejected','recheck-failed');
++      setParseStatus('局部复查未通过，已撤回试修并保留上次通过自查的场景。',true);
++      offerVerifiedScene(h);
++    } else {
++      finish('blocked','scene-changed');
++      setParseStatus('复查过程中场景改变，停止自动修复，当前编辑未被覆盖。',true);
++    }
++    return true;
++  } catch(e) {
++    if(!owns())return true;
++    const reverted=restore();
++    finish('rejected',String(e).slice(0,160));
++    setParseStatus('局部恢复异常：'+String(e).slice(0,160)+(reverted?'；已撤回试修。':'；未覆盖当前编辑。'),true);
++    offerVerifiedScene(h);
++    return true;
++  }
++}
++
+ const adoptedAgentPlanSignature = new WeakMap();
+ let agentPerf = [];
+ const markAgentPerf = () => performance.now();
+@@ -13283,6 +13375,15 @@
+ 
+ async function runAgentVerify(auto = true) {
+   if (verifyBusy) return;
++  // A second click on exactly the scene just physically reverified is not a new job.
++  const h=lastGoodRampScene, local=localSupportResult;
++  if(!auto&&h?.epoch===sceneEpoch&&h.plan===agentPlan&&local?.state==='verified'&&
++      local.epoch===sceneEpoch&&local.revision===docEditRevision&&local.plan===agentPlan&&
++      h.planSig===supportPlanSignature(agentPlan)&&supportSignature(doc)===supportSignature(h.doc)) {
++    setParseStatus('装置和可执行计划未改变，保留上次物理复查结果，不重复重建。',false);
++    return;
++  }
++
+   if (!agentVerifyCtx) { if (!auto) toast('没有可自查的建场记录'); return; }
+   verifyBusy = true;
+   // O-004 自查令牌：探针跨多次事件循环让帧，期间切场景/重置/undo 则整轮报告作废——
+@@ -13294,10 +13395,14 @@
+   const verifyAlive = () => sceneEpoch === epoch0 && activeVerifyRunId === runId && agentPlan === verifyPlan;
+   const rb = $('btnRerunVerify');   // UI-549：自查秒级可完成但可连点 → busy 态禁手
+   if (rb) { rb.disabled = true; setBtnText('btnRerunVerify', '自查中…'); }
+-  let completed = false;
++  let completed = false, localHandled = false;
+   const traceStart=markAgentPerf();
+   try {
+-    completed = await runAgentVerifyInner(verifyAlive) === true;
++    completed = await runAgentVerifyInner(verifyAlive,{positionRepairs:!hasCheckpointRampLoss()}) === true;
++    if(completed&&verifyAlive()) {
++      if(agentVerifyState?.summary.error===0) rememberVerifiedSupport();
++      else localHandled=await tryLocalVerifiedSupport(verifyAlive);
++    }
+   } finally {
+     recordAgentPerf('verify',traceStart,{completed});
+     verifyBusy = false;
+@@ -13307,7 +13412,7 @@
+     // 修订触发放在 verify 闭周期外：patch 内部会重放完整建场+verify，
+     // 若在 verifyBusy=true 时递归会被自锁挡掉（首版设计踩过）。
+     // O-004：过期/烂尾轮绝不调度修订——拿着旧场景报告烧新场景的 API 是双重污染。
+-    if (completed && aliveNow) scheduleAgentPatch();
++    if (completed && aliveNow && !localHandled) scheduleAgentPatch();
+   }
+ }
+ 
+@@ -13519,7 +13624,7 @@
+   }
+ }
+ 
+-async function runAgentVerifyInner(verifyAlive = () => true) {
++async function runAgentVerifyInner(verifyAlive = () => true, {positionRepairs=true} = {}) {
+   const ctx = agentVerifyCtx;
+   refreshAgentVerifyCtxFromDoc(ctx);
+   // 已被教师删除的对象不参与几何/运动核对；但要保留在原始 ctx 映射中，
+@@ -13565,7 +13670,7 @@
+   // 上抛球，弹出抵消初速后坠出世界）。承景若真有问题交给模型修订，不动几何。
+   const SCENERY = new Set(['ground', 'ramp', 'curvedRamp', 'bowl', 'waveFloor', 'track', 'tank', 'conveyor', 'pulley']);
+   const fixables = findings.filter((f) => {
+-    if (f.sev !== 'error' || !f.repair) return false;
++    if (!positionRepairs || f.sev !== 'error' || !f.repair) return false;
+     const it = ctx.items.find((x) => x.id === f.id);
+     if (it && isCollisionFreeBorisItem(it)) return false;   // P0-3 双保险：无碰撞 Boris 粒子永不抬升/重排 lanes
+     return !(it && SCENERY.has(it.type) && f.repair === 'lift');
+@@ -14416,6 +14521,7 @@
+ }
+ 
+ function renderAgentVerify() {
++  $('btnUseVerifiedSupportScene')?.remove();
+   const grp = $('verifyGrp'), body = $('verifyBody'), badge = $('verifyBadge');
+   if (!grp || !agentVerifyState) return;
+   const { findings, summary } = agentVerifyState;
+@@ -15611,6 +15717,9 @@
+   // 做成可复现故障，验证「检出→修复→复检」闭环；仅测试用，不在 UI 暴露）
+   selfCheck: async () => { await runAgentVerify(false); return agentVerifyState; },
+   __injectFault: (name) => injectFault(name),
++  localSupportState: () => localSupportResult&&localSupportResult.epoch===sceneEpoch&&localSupportResult.plan===agentPlan?{
++    state:localSupportResult.state,detail:localSupportResult.detail,
++    checkpointCount:lastGoodRampScene?.doc.entities.length??0}:null,
+   agentBusy: () => verifyBusy || agentPatchBusy || applyAgentBusy,   // 建场分批/自查探针/模型修订进行中，测试屏障用（O-004 补 applyAgentBusy：注释一直声称覆盖建场，实现漏了）
+   agentPatchState: () => ({ rounds: agentPatchRounds, busy: agentPatchBusy, max: AGENT_PATCH_MAX,
+     terminalReason: agentPatchTerminal?.plan===agentPlan&&agentPatchTerminal.epoch===sceneEpoch&&agentPatchTerminal.revision===docEditRevision ? agentPatchTerminal.reason : null }),
+--- /dev/null
++++ b/src/engine/verified-support-repair.mjs
+@@ -0,0 +1,17 @@
++const sorted = x => Array.isArray(x) ? x.map(sorted) : x && typeof x === 'object'
++  ? Object.fromEntries(Object.keys(x).sort().map(k=>[k,sorted(x[k])])) : x;
++export const supportSignature = x => JSON.stringify(sorted(x));
++
++// Narrow proof: a previously verified required static ramp is the only document delta.
++// This intentionally excludes guessed geometry, replacements, attachments or user edits.
++export function recoverVerifiedRamp(prev,current,items) {
++ const before=prev.entities, after=current.entities;
++ const missing=before.filter(e=>!after.some(n=>n.id===e.id));
++ if(missing.length!==1)return null;
++ const e=missing[0], record=items.find(x=>x.id===e.id&&x.missingInDoc&&x.planIdx>=0);
++ if(!record||e.type!=='ramp'||e.source!=='agent'||e.physics?.body!=='fixed'||
++    e.attach?.length||e.joints?.length||before.some(x=>x.attach?.includes(e.id)||x.joints?.some(j=>j.target===e.id)))return null;
++ const expected={...prev,entities:before.filter(x=>x.id!==e.id)};
++ if(supportSignature(expected)!==supportSignature(current))return null;
++ return {entity:structuredClone(e),index:before.indexOf(e)};
++}

@@ -1,0 +1,283 @@
+--- a/src/workbench.js
++++ b/src/workbench.js
+@@ -1,4 +1,4 @@
+-import { recoverVerifiedRamp, supportSignature } from './engine/verified-support-repair.mjs';
++import { recoverVerifiedRamp, recoverVerifiedSpring, springRelationFault, supportSignature } from './engine/verified-support-repair.mjs';
+ import { sourceExplanation } from './engine/source-explanation.mjs';
+ // workbench.js — 工作台主体：文档状态机 + UI 接线
+ // 单一数据流：UI/Agent → 修改 doc → rebuild（编辑态）→ commit 历史 + 自动保存。
+@@ -11305,6 +11305,7 @@
+   $('curveForceQuestion').removeAttribute('src');
+ }
+ function clearQuestionEvidence() {
++  $('verifiedSupportRecovery')?.remove();
+   hideCurveForceCard();
+   agentPlan = null; agentPlanApplied = false; agentExplain = null;
+   agentVerifyState = null; agentVerifyCtx = null; agentChanges = [];
+@@ -13240,12 +13241,18 @@
+     const e = getEntity(doc, it.id);
+     return n + (e && Array.isArray(e.joints) ? e.joints.length : 0);
+   }, 0);
++  agentVerifyCtx.springLinks=[];
+   let avSeq = 0;
+   for (const at of (agentPlan.attaches || [])) {
+     if ((agentChanges.find((c) => c.type === 'attach' && c.idx === avSeq) || {}).skipped) { avSeq++; continue; }
+     avSeq++;
+     const ea = getEntity(doc, created[at.from]), eb = getEntity(doc, created[at.to]);
+     if (!ea || !eb) continue;
++    if(at.type==='spring') {
++      const connected=doc.entities.filter(e=>e.type==='spring'&&e.source==='agent'&&e.attach?.length===2&&
++        e.attach.includes(ea.id)&&e.attach.includes(eb.id)&&ea.id!==eb.id);
++      if(connected.length===1)agentVerifyCtx.springLinks.push({id:connected[0].id,aId:ea.id,bId:eb.id,label:connected[0].name});
++    }
+     agentVerifyCtx.attaches.push({
+       type: at.type, aName: ea.name, bName: eb.name,
+       aPos: [...ea.transform.pos], bPos: [...eb.transform.pos],
+@@ -13271,49 +13278,70 @@
+ function supportPlanSignature(plan) {
+   // Verification annotates the review object (e.g. runtime bookkeeping); only
+   // buildable overrides decide whether the accepted physical plan has changed.
+-  return supportSignature(planToOverrides(structuredClone(plan)));
++  return supportSignature({objects:planToOverrides(structuredClone(plan)),attaches:plan.attaches||[]});
+ }
+ function rememberVerifiedSupport() {
+-  if (agentPlan?.readiness === 'schematic' || !agentVerifyCtx?.items?.some(it=>it.type==='ramp'&&it.planIdx>=0)) return;
+-  lastGoodRampScene={epoch:sceneEpoch,plan:agentPlan,planSig:supportPlanSignature(agentPlan),doc:structuredClone(doc)};
++  $('verifiedSupportRecovery')?.remove();
++  if (agentPlan?.readiness === 'schematic') return;
++  const springLinks=(agentVerifyCtx?.springLinks||[]).filter(link=>!springRelationFault(link,doc,runtime));
++  if (!springLinks.length&&!agentVerifyCtx?.items?.some(it=>it.type==='ramp'&&it.planIdx>=0)) return;
++  lastGoodRampScene={epoch:sceneEpoch,plan:agentPlan,planSig:supportPlanSignature(agentPlan),
++    doc:structuredClone(doc),springLinks:structuredClone(springLinks)};
+ }
+ function offerVerifiedScene(healthy) {
+-  if($('btnUseVerifiedSupportScene'))return;
++  if($('verifiedSupportRecovery'))return;
++  const row=document.createElement('span');row.id='verifiedSupportRecovery';
+   const b=document.createElement('button');b.type='button';b.id='btnUseVerifiedSupportScene';
+-  b.textContent='恢复上次通过自查的场景（替换，可撤销）';
++  b.textContent='恢复上次通过自查的场景…';
++  const eligible=()=>healthy===lastGoodRampScene&&healthy.epoch===sceneEpoch&&healthy.plan===agentPlan&&mode==='edit'&&!verifyBusy;
+   b.onclick=()=>{
+-    if(healthy!==lastGoodRampScene||healthy.epoch!==sceneEpoch||healthy.plan!==agentPlan||mode!=='edit')return;
+-    applyDoc(structuredClone(healthy.doc),'恢复上次通过自查的场景');
++    if(!eligible())return;
++    const revision=docEditRevision, documentBefore=doc, sig=supportSignature(doc);
++    const c=document.createElement('button');c.type='button';c.id='btnConfirmVerifiedSupportScene';
++    c.textContent='确认替换（可撤销）';
++    const x=document.createElement('button');x.type='button';x.id='btnCancelVerifiedSupportScene';x.textContent='取消';
++    x.onclick=()=>row.replaceChildren(b);
++    c.onclick=()=>{
++      if(!eligible()||revision!==docEditRevision||documentBefore!==doc||sig!==supportSignature(doc)){
++        row.replaceChildren(b); setParseStatus('场景已改变，未恢复。重新自查后再决定。',true); return;
++      }
++      row.remove();
++      applyDoc(structuredClone(healthy.doc),'恢复上次通过自查的场景');
++    };
++    row.replaceChildren(c,x);
+   };
+-  // The parse input may be folded after build. Put recovery at the actual verification controls.
+-  $('btnRerunVerify')?.parentElement?.append(b);
++  // Verification ordinarily advances to the readout view; unresolved cases need the verification panel visible.
++  setCopilotSeg('build');
++  row.append(b);
++  $('verifyGrp')?.append(row);
+ }
+-function hasCheckpointRampLoss() {
++function hasCheckpointConstraintFault() {
+   const h=lastGoodRampScene;
+-  return h?.epoch===sceneEpoch&&h.plan===agentPlan&&mode==='edit'&&
+-    agentVerifyCtx?.items?.some(it=>it.type==='ramp'&&it.planIdx>=0&&!getEntity(doc,it.id));
++  return h?.epoch===sceneEpoch&&h.plan===agentPlan&&mode==='edit'&&(
++    agentVerifyCtx?.items?.some(it=>it.type==='ramp'&&it.planIdx>=0&&!getEntity(doc,it.id))||
++    h.springLinks.some(link=>springRelationFault(link,doc,runtime)));
+ }
+ async function tryLocalVerifiedSupport(verifyAlive) {
+   const h=lastGoodRampScene, ctx=agentVerifyCtx;
+-  if (!h || h.epoch!==sceneEpoch || h.plan!==agentPlan || mode!=='edit' ||
+-      !ctx?.items?.some(it=>it.missingInDoc&&it.type==='ramp'&&it.planIdx>=0)) return false;
++  if(!hasCheckpointConstraintFault())return false;
+   const editRevision=docEditRevision, doc0=doc;
+   const owns=()=>verifyAlive()&&doc===doc0&&docEditRevision===editRevision;
+   if (localSupportResult?.plan===agentPlan&&localSupportResult.revision===editRevision&&localSupportResult.epoch===sceneEpoch) return true;
+-  const choice=h.planSig===supportPlanSignature(agentPlan)?recoverVerifiedRamp(h.doc,doc,ctx.items):null;
++  const choice=h.planSig===supportPlanSignature(agentPlan)?(recoverVerifiedRamp(h.doc,doc,ctx.items)||recoverVerifiedSpring(h.doc,doc,h.springLinks)):null;
+   const begin=markAgentPerf();
+   const finish=(state,detail)=>{
+     localSupportResult={state,detail,epoch:sceneEpoch,revision:docEditRevision,plan:agentPlan};
+-    recordAgentPerf('local-ramp-repair', begin,{state,detail});
++    recordAgentPerf('local-required-component-repair', begin,{state,detail});
+   };
+   if (!choice) {
+     finish('blocked','nonlocal-change');
+-    setParseStatus('缺少已验证支撑，且当前装置还有别的改动；保留现场与上次通过自查的场景，不整场自动重建。',true);
++    setParseStatus('当前连接或支撑有问题，无法证明只缺一个原件；保留现场与上次通过自查的场景，不整场自动重建。',true);
+     offerVerifiedScene(h);
+     return true;
+   }
+   const priorState=agentVerifyState, targetSig=supportSignature(h.doc);
+   const {entity,index}=choice;
++  const label=entity.type==='spring'?'弹簧':'斜坡';
+   doc.entities.splice(index,0,entity);
+   const candidateSig=supportSignature(doc);
+   const restore=()=>{
+@@ -13332,10 +13360,10 @@
+     const check=await runAgentVerifyInner(owns,{positionRepairs:false});
+     if(!owns())return true;
+     if(check&&agentVerifyState?.summary.error===0&&supportSignature(doc)===targetSig) {
+-      commitChange('局部恢复必需斜坡（原 ID；已重跑自查）');
++      commitChange('局部恢复必需'+label+'（原 ID；已重跑自查）');
+       rememberVerifiedSupport();
+       finish('verified',entity.id);
+-      setParseStatus('只恢复了斜坡原件，其余对象不动；复查通过，不重新询问模型。',false);
++      setParseStatus('只恢复了'+label+'原件，其余对象不动；复查通过，不重新询问模型。',false);
+       return true;
+     }
+     if(restore()){
+@@ -13398,7 +13426,7 @@
+   let completed = false, localHandled = false;
+   const traceStart=markAgentPerf();
+   try {
+-    completed = await runAgentVerifyInner(verifyAlive,{positionRepairs:!hasCheckpointRampLoss()}) === true;
++    completed = await runAgentVerifyInner(verifyAlive,{positionRepairs:!hasCheckpointConstraintFault()}) === true;
+     if(completed&&verifyAlive()) {
+       if(agentVerifyState?.summary.error===0) rememberVerifiedSupport();
+       else localHandled=await tryLocalVerifiedSupport(verifyAlive);
+@@ -13640,6 +13668,12 @@
+     penetrations[it.id] = (it.type === 'bowl' || it.type === 'rope' || it.type === 'spring' || it.type === 'tank' || it.type === 'ground' || it.type === 'track' || it.type === 'ramp' || it.type === 'curvedRamp' || it.type === 'waveFloor' || it.onTrack || isCollisionFreeBorisItem(it) || isDoubleRodFixture) ? 0 : (entityPoseBlocked(it.id, it.pos) || 0);
+   }
+   let findings = auditStatic({ ...auditCtx, penetrations });
++  const liveSpringFindings=(ctx.springLinks||[]).map(link=>{
++    const reason=springRelationFault(link,doc,runtime);
++    return {sev:reason?'error':'ok',cat:'连接·真实弹簧',item:link.label,id:link.id,
++      msg:reason||'已核对题给两端 ID 与实际 Rapier 弹簧'};
++  });
++
+   let fidelityRows = findings.fidelityRows || [];
+   // 综合装置链的板/块/弹簧/挡墙是确定性紧密装配：通用射线嵌入审计会把设计接触、
+   // 弹簧端点没入连接面、管内约束球误报成嵌入。此类场景的空间关系由 chainLayout 保证，
+@@ -13663,6 +13697,7 @@
+   // O-007：电磁不是实体计数题。静态专项账复核共盒匀强 E/B、charge/Boris 接口、
+   // v=E/B 解析抵消与屏对准；不支持的电磁结构在这里诚实亮红/亮黄。
+   findings.push(...auditElectromagneticStatic(auditCtx));
++  findings.push(...liveSpringFindings);
+   // ---- 2. 自动修复（一轮 ≤6 处）：嵌入抬升 / 坡面重算落点 / 题给位置还原 ----
+   let repaired = 0;
+   // RP-FIX（地上钉）：承景类（地面/斜面/曲面/轨道/水槽）不参与抬升修复——嵌入的根源几乎
+@@ -14521,7 +14556,6 @@
+ }
+ 
+ function renderAgentVerify() {
+-  $('btnUseVerifiedSupportScene')?.remove();
+   const grp = $('verifyGrp'), body = $('verifyBody'), badge = $('verifyBadge');
+   if (!grp || !agentVerifyState) return;
+   const { findings, summary } = agentVerifyState;
+--- a/src/engine/runtime.js
++++ b/src/engine/runtime.js
+@@ -856,7 +856,8 @@
+         }
+         if (jd) {
+           try {
+-            this.world.createImpulseJoint(jd, bodyA.body, bodyB.body, true);
++            const linkJoint = this.world.createImpulseJoint(jd, bodyA.body, bodyB.body, true);
++            if (e.type === "spring") bind.springJoint = linkJoint;
+           } catch (err) {
+             this.linkFailures.push({ type: e.type, id: e.id, error: String(err && err.message) });
+           }
+--- a/src/engine/parse-schema.js
++++ b/src/engine/parse-schema.js
+@@ -2203,10 +2203,19 @@
+   // AG-537/MOD-507 竖直分支：锚在球正上方(题给位置 y 差 ≥ rest×0.8)或题面「竖直/悬挂」→
+   // 真竖直布局(重力保留,球挂锚下原长处),不再错建水平无重力理想化
+   const vertText = [plan.questionType, plan.goal, plan.environment, ...plan.keyPoints].join('');
+-  const anchorE = plan.entities.find((e) => e.type === 'box' || e.type === 'ground');
++  const fixedBox = plan.entities.find((e) => e.type === 'box' && e.given.fixed);
++  const movingBox = plan.entities.find((e) => e.type === 'box' && !e.given.fixed);
++  const fixedPos = fixedBox?.given.position, movingPos = movingBox?.given.position;
++  const cart = !sphere && plan.entities.length === 2 && plan.attaches.length === 1
++    && at.type === 'spring' && fixedPos && movingPos && /水平/.test(vertText)
++    && Math.abs(fixedPos[1] - movingPos[1]) <= LAYOUT_POS_TOL
++    && Math.abs(fixedPos[2] - movingPos[2]) <= LAYOUT_POS_TOL
++    && [at.from, at.to].includes(plan.entities.indexOf(fixedBox))
++    && [at.from, at.to].includes(plan.entities.indexOf(movingBox)) ? movingBox : null;
++  const anchorE = cart ? fixedBox : plan.entities.find((e) => e.type === 'box' || e.type === 'ground');
+   const anchorIdx = anchorE ? plan.entities.indexOf(anchorE) : -1;
+   const anchorPos = anchorE ? (anchorE.given.position ?? null) : null;
+-  const ballPos = sphere ? (sphere.given.position ?? null) : null;
++  const ballPos = (sphere ?? cart)?.given.position ?? null;
+   const isVertical = /竖直|悬挂|竖直悬挂|吊|挂/.test(vertText)
+     || (anchorPos && ballPos && anchorPos[1] - ballPos[1] >= rest * 0.8 && Math.abs(anchorPos[0] - ballPos[0]) < 0.3);
+   if (isVertical) {
+@@ -2260,7 +2269,9 @@
+   // 水平理想化弹簧：物理上弹簧两端可以是任意两点（gravityScale=0，无接触污染），
+   // 所以题给墙位/球位都可精确同时实建；缺哪一端才用 rest+stretch 反解另一端。
+   const stretch = 0.4;
+-  const rB = sphere ? (sphere.given.radius ?? 0.15) : 0.15;
++  const moving = cart ?? sphere;
++  const cartDims = cart ? boxDimsFromGiven(cart, { sx: 0.55, sy: 0.24, sz: 0.40 }) : null;
++  const rB = cartDims ? cartDims.sx / 2 : (sphere?.given.radius ?? 0.15);
+   const wallDims0 = boxDimsFromGiven(anchorE, { sx: 0.3, sy: 1.2, sz: 1.2 });
+   const sep = wallDims0.sx / 2 + rB + rest + stretch;   // 表面距=rest+stretch 的中心距换算
+   let wallPos, bPos;
+@@ -2288,19 +2299,19 @@
+     ...(anchorIdx >= 0 ? { planIdx: anchorIdx } : {}),
+   });
+   out.push({
+-    type: 'sphere', name: sphere ? sphere.name || '振子小球' : '振子小球', source: 'agent',
+-    params: { radius: rB },
++    type: cart ? 'box' : 'sphere', name: moving?.name || '振子小球', source: 'agent',
++    params: cartDims ?? { radius: rB },
+     transform: { pos: bPos.map((v) => +v.toFixed(5)), rot: [0, 0, 0] },
+     physics: {
+-      body: 'dynamic', mass: m,
+-      friction: physFriction(sphere, 0), restitution: physRestitution(sphere, 0.1),
+-      linvel: sphere && sphere.given.velocity ? [...sphere.given.velocity] : [0, 0, 0],
+-      angvel: sphere && sphere.given.angvel ? [...sphere.given.angvel] : [0, 0, 0],
++      body: 'dynamic', mass: cart ? (cart.given.mass ?? 1) : m,
++      friction: physFriction(moving, 0), restitution: physRestitution(moving, 0.1),
++      linvel: moving?.given.velocity ? [...moving.given.velocity] : [0, 0, 0],
++      angvel: moving?.given.angvel ? [...moving.given.angvel] : [0, 0, 0],
+       linDamping: 0, angDamping: 0, gravityScale: 0,
+     },
+-    render: { material: 'chrome' },
++    render: { material: cart ? 'brass' : 'chrome' },
+     measured: true,
+-    ...(sphereIdx >= 0 ? { planIdx: sphereIdx } : {}),
++    ...(moving ? { planIdx: plan.entities.indexOf(moving) } : {}),
+   });
+   return out;
+ }
+--- a/src/engine/verified-support-repair.mjs
++++ b/src/engine/verified-support-repair.mjs
+@@ -15,3 +15,31 @@
+  if(supportSignature(expected)!==supportSignature(current))return null;
+  return {entity:structuredClone(e),index:before.indexOf(e)};
+ }
++
++// A named plan relation is not evidence that a native joint was built.
++// The binder records the concrete spring joint after successful native insertion.
++export function springRelationFault(link, document, runtime) {
++ const {id,aId,bId}=link;
++ const e=document.entities.find(x=>x.id===id);
++ if(!e)return '缺少计划中的弹簧实体';
++ if(e.type!=='spring'||!Array.isArray(e.attach)||e.attach.length!==2||
++    !e.attach.includes(aId)||!e.attach.includes(bId))return '弹簧连接的端点和题给对象不一致';
++ const joint=runtime.binds.get(id)?.springJoint;
++ const a=runtime.binds.get(aId)?.body, b=runtime.binds.get(bId)?.body;
++ if(!joint?.isValid()||!a||!b)return '题给弹簧没有实际 Rapier 关节';
++ const pair=[joint.body1()?.handle,joint.body2()?.handle];
++ return pair.includes(a.handle)&&pair.includes(b.handle)?null:'原生关节的实际两端与计划不一致';
++}
++
++export function recoverVerifiedSpring(prev,current,links) {
++ const before=prev.entities, after=current.entities;
++ const missing=before.filter(e=>!after.some(n=>n.id===e.id));
++ if(missing.length!==1)return null;
++ const e=missing[0],rel=links.find(x=>x.id===e.id);
++ if(!rel||e.source!=='agent'||e.type!=='spring'||e.attach?.length!==2||
++    !e.attach.includes(rel.aId)||!e.attach.includes(rel.bId)||rel.aId===rel.bId||
++    before.some(x=>x.attach?.includes(e.id)||x.joints?.some(j=>j.target===e.id)))return null;
++ const expected={...prev,entities:before.filter(x=>x.id!==e.id)};
++ if(supportSignature(expected)!==supportSignature(current))return null;
++ return {entity:structuredClone(e),index:before.indexOf(e)};
++}
