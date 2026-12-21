@@ -18,6 +18,9 @@ registerHooks({
     if (specifier === 'three') {
       return { url: pathToFileURL(join(ROOT, 'vendor/three/three.module.js')).href, shortCircuit: true };
     }
+    if (specifier.startsWith('three/addons/')) {
+      return { url: pathToFileURL(join(ROOT,'vendor/three/addons',specifier.slice('three/addons/'.length))).href, shortCircuit: true };
+    }
     return nextResolve(specifier, context);
   },
 });
@@ -75,8 +78,22 @@ const EXPECT = {
 };
 
 // ---------- 通用：全部预置结构与引用闭合 ----------
-test('预置注册表完整（原有 10 + 新增 25 = 35）', () => {
-  assert.deepEqual(Object.keys(PRESETS).sort(), Object.keys(EXPECT).sort());
+const RELEASE_IDS=['capacitorDeflectionLab','compoundPendulumLab','cyclotron','exbDriftLab','flywheelBrake',
+  'gyroscopePrecession','helicalMotionLab','leverTorqueLab','magneticMirrorLab','massSpectrometer','massivePulleyAtwood',
+  'particleCollisionLab','rollingInertiaRace','rutherfordScatteringLab','torsionPendulum','turntableDrop','velocitySelector'];
+test('预置注册表完整：35 个既有预置及课堂分支明确新增的课件', () => {
+  assert.deepEqual(Object.keys(PRESETS).sort(), [...Object.keys(EXPECT),...RELEASE_IDS].sort());
+  for (const id of RELEASE_IDS) {
+    const entities=getPreset(id).entities;
+    assert(entities.length>0,id);
+    const ids=new Set(entities.map(e=>e.id));
+    assert.equal(ids.size,entities.length,id+' unique entities');
+    for (const e of entities) {
+      assert(e.id&&e.type&&e.transform.pos.length===3&&e.transform.pos.every(Number.isFinite),id);
+      for(const target of e.attach??[])assert(ids.has(target),id+' attach');
+      for(const joint of e.joints??[])assert(ids.has(joint.target),id+' joint');
+    }
+  }
   for (const id of NEW_IDS) {
     assert.equal(PRESETS[id].id, id);
     assert.ok(PRESETS[id].label.length > 0);

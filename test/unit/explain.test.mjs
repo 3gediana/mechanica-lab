@@ -96,12 +96,14 @@ test('弹簧振子：峰值间隔法测周期', () => {
   const m = 1, k = 20, T = 2 * Math.PI * Math.sqrt(m / k);
   const doc = mk({
     entities: [
-      { id: 's', type: 'spring', params: { stiffness: k, restLength: 0.8, damping: 0 }, physics: { body: 'fixed', mass: 0 } },
-      { id: 'b', type: 'sphere', physics: { body: 'dynamic', mass: m, linvel: [0, 0, 0] } },
+      { id: 'g', type: 'ground', params: { sx: 4, sy: .10, sz: 1 }, transform: { pos: [1,-.05,0] }, physics: { body:'fixed', friction:0 } },
+      { id: 'a', type: 'box', params: { sx: .20 }, transform: { pos: [0,.10,0] }, physics: { body:'fixed' } },
+      { id: 's', type: 'spring', attach:['a','b'], params: { stiffness: k, restLength: 0.8, damping: 0 }, physics: { body: 'fixed', mass: 0 } },
+      { id: 'b', type: 'sphere', params: { radius: .10 }, transform: { pos: [.60,.10,0] }, physics: { body: 'dynamic', mass: m, linvel: [0, 0, 0], friction:0 } },
     ],
   });
   const series = [];
-  const x0 = 1.4;
+  const x0 = 1.0;
   for (let t = 0; t <= 6.5; t += 1 / 60) {
     const x = x0 - 0.4 * Math.cos(2 * Math.PI * t / T);   // 围绕平衡位简谐
     series.push({ t, pos: [x, 0, 0], speed: 0, vel: [0, 0, 0] });

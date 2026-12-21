@@ -3,6 +3,7 @@
 // 设计口径：录「演示过程」而非裸视口——看视频的人不知道 DOM 面板长什么样，
 // 字幕+题图角标让一段 3D 画面自带「谁在解析、搭了什么、原题是什么」的叙事。
 // 帧源约定：主渲染器 preserveDrawingBuffer=true（viewport.js 同款开关），任意时刻 drawImage 均非黑帧。
+import { drawMathTextFit, measureMathText } from './math-notation.js';
 
 const S = {
   active: false, src: null, cv: null, ctx: null,
@@ -141,19 +142,33 @@ export const recorder = {
       ctx.strokeRect(px, py, w, h);
     }
 
-    // Agent 字幕（左下）：最新一条状态，5s 后淡出
+    // Agent 字幕（左下）：最新一条状态，5s 后淡出。公式走同一 AST/canvas 排版：
+    // 下标/上标真实错位，受控除法用水平分数线；宽度不足先缩字号，横向压缩只作最后兜底。
     const a = captionAlpha(now);
     if (S.caption && a > 0.01) {
-      ctx.font = `${Math.round(14.5 * s)}px "Segoe UI", "Microsoft YaHei", system-ui, sans-serif`;
-      const cw = Math.min(ctx.measureText(S.caption).width + 22 * s, cv.width * 0.8);
-      const ch2 = 26 * s;
+      const family = '"Segoe UI", "Microsoft YaHei", system-ui, sans-serif';
+      const maxTextW = cv.width * 0.8 - 22 * s;
+      let fontSize = Math.max(13, 16 * s);
+      let measured = measureMathText(ctx, S.caption, { fontSize, family });
+      if (measured.width > maxTextW) {
+        fontSize = Math.max(12.2 * s, fontSize * (maxTextW / measured.width));
+        measured = measureMathText(ctx, S.caption, { fontSize, family });
+      }
+      const cw = Math.min(measured.width + 22 * s, cv.width * 0.8);
+      const ch2 = Math.max(28 * s, measured.height + 10 * s);
       const cy = cv.height - pad - ch2;
       ctx.globalAlpha = a;
       ctx.fillStyle = 'rgba(10,11,13,.74)';
       roundRect(ctx, pad, cy, cw, ch2, 6 * s);
       ctx.fill();
-      ctx.fillStyle = '#e8ebef';
-      ctx.fillText(S.caption, pad + 11 * s, cy + ch2 / 2 + 1, cv.width * 0.8 - 22 * s);
+      drawMathTextFit(ctx, S.caption, pad + 11 * s, cy + ch2 / 2, {
+        fontSize,
+        minFontSize: 11.8 * s,
+        maxWidth: maxTextW,
+        family,
+        color: '#e8ebef',
+        valign: 'middle',
+      });
       ctx.globalAlpha = 1;
     }
 

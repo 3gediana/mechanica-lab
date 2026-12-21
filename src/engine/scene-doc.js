@@ -98,27 +98,38 @@ export class History {
   }
   // 在一次已完成的变更后调用：记录当前态，清空重做。
   // 与栈顶快照相同的提交不入栈（Enter 提交后 blur 的 change 重放、无实效编辑都会产生重复快照）。
-  commit(snapshotFn, label) {
+  commit(snapshotFn, label, meta = null) {
     const snap = snapshotFn();
     const top = this.undoStack[this.undoStack.length - 1];
     if (top && top.snap === snap) return;
-    this.undoStack.push({ snap, label });
+    this.undoStack.push({ snap, label, meta: meta == null ? null : JSON.parse(JSON.stringify(meta)) });
     if (this.undoStack.length > this.cap) this.undoStack.shift();
     this.redoStack.length = 0;
   }
-  canUndo() { return this.undoStack.length > 0; }
+  canUndo() { return this.undoStack.length > 1; }
   canRedo() { return this.redoStack.length > 0; }
   // 栈顶 = 当前态。undo：当前态压入 redo，返回弹掉栈顶后的新栈顶（上一个历史态）。
-  undo(snapshotFn) {
+  undo(snapshotFn, currentMeta = null) {
     if (this.undoStack.length < 2) return null;   // 只剩当前态，无可撤销
     const item = this.undoStack.pop();
-    this.redoStack.push({ snap: snapshotFn(), label: item.label });
-    return JSON.parse(this.undoStack[this.undoStack.length - 1].snap);
+    this.redoStack.push({
+      snap: snapshotFn(), label: item.label,
+      meta: currentMeta == null ? null : JSON.parse(JSON.stringify(currentMeta)),
+    });
+    const target = this.undoStack[this.undoStack.length - 1];
+    // 文档正文不能容纳“载入通道/provenance”这类 UI 上下文；调用方在解析正文后
+    // 立即读 lastMeta 恢复。它与 snap 同事务进出栈，避免跨 preset undo 串上下文。
+    this.lastMeta = target.meta == null ? null : JSON.parse(JSON.stringify(target.meta));
+    return JSON.parse(target.snap);
   }
-  redo(snapshotFn) {
+  redo(snapshotFn, currentMeta = null) {
     const item = this.redoStack.pop();
     if (!item) return null;
-    this.undoStack.push({ snap: snapshotFn(), label: item.label });
+    this.undoStack.push({
+      snap: snapshotFn(), label: item.label,
+      meta: currentMeta == null ? null : JSON.parse(JSON.stringify(currentMeta)),
+    });
+    this.lastMeta = item.meta == null ? null : JSON.parse(JSON.stringify(item.meta));
     return JSON.parse(item.snap);
   }
   reset() { this.undoStack.length = 0; this.redoStack.length = 0; }

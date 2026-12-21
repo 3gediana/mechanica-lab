@@ -6,8 +6,8 @@ import * as THREE from 'three';
 // FX-507 复用向量（模块级零分配）
 const _nrm = new THREE.Vector3();
 const _zAxis = new THREE.Vector3(0, 0, 1);
-const _gold = new THREE.Color(0xd9a441);
-const _goldHot = new THREE.Color(0xfff0d0);
+const _gold = new THREE.Color(0x1d4ed8);
+const _goldHot = new THREE.Color(0xea580c);
 
 const P_MAX = 320;             // 粒子池容量（固定，零分配循环）
 const RING_POOL = 24;
@@ -20,12 +20,12 @@ export const REDUCED_MOTION = typeof matchMedia === 'function'
 // 材质音色 → 粒子观感（与声音三音色同源映射，同一碰撞同一"材质语言"）。
 // 加法混合下「颜色即亮度」：尘雾系必须用中亮暖色才在暗背景可感；贴地系低 up 短滞空。
 const TINT = {
-  // 火花：高速四散、亮暖白、短命
-  ceramic: { color: 0xffe9b8, n: [10, 20], radial: [1.0, 2.6], up: [0.5, 2.0], life: [0.3, 0.6], fadeExp: 2.0, grav: 6.5 },
-  // 木质尘雾：饱和暖棕（调暗保色相——加法混合+无色调映射下亮色会糊白）、贴地翻滚、长命雾感
-  wood: { color: 0xb08444, n: [20, 30], radial: [0.3, 1.2], up: [0.2, 0.9], life: [0.8, 1.25], fadeExp: 1.0, grav: 4.0 },
-  // 橡胶闷噗：低速小尘、暖灰、几乎不离地、较快沉降
-  rubber: { color: 0x9a8b7a, n: [9, 16], radial: [0.15, 0.6], up: [0.1, 0.4], life: [0.5, 0.85], fadeExp: 1.3, grav: 3.5 },
+  // 金属/陶瓷撞击：博朗信号橙高饱和细粒，在暖白展台底面清晰利落
+  ceramic: { color: 0xea580c, n: [10, 20], radial: [1.0, 2.6], up: [0.5, 2.0], life: [0.3, 0.6], fadeExp: 2.0, grav: 6.5 },
+  // 木质尘雾：深胡桃暖棕，贴地翻滚
+  wood: { color: 0x7c5329, n: [20, 30], radial: [0.3, 1.2], up: [0.2, 0.9], life: [0.8, 1.25], fadeExp: 1.0, grav: 4.0 },
+  // 橡胶闷噗：深石板灰，低速沉降
+  rubber: { color: 0x475569, n: [9, 16], radial: [0.15, 0.6], up: [0.1, 0.4], life: [0.5, 0.85], fadeExp: 1.3, grav: 3.5 },
 };
 
 function makeSoftTexture() {
@@ -69,8 +69,8 @@ export class JuiceFX {
     this._pgeo = geo;
     this._pcol = col;
     const mat = new THREE.PointsMaterial({
-      size: 0.13, map: makeSoftTexture(), vertexColors: true, transparent: true,
-      opacity: 0.85, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending, sizeAttenuation: true,
+      size: 0.068, map: makeSoftTexture(), vertexColors: true, transparent: true,
+      opacity: 0.72, depthWrite: false, depthTest: false, blending: THREE.NormalBlending, sizeAttenuation: true,
     });
     // ACES 会把加法混合的亮粒子滚降成白色（色相被裁——wood 终审教训），粒子绕过色调映射；
     // depthTest 关闭：尘雾像烟一样穿读（球体遮挡会让撞击点正下方尘雾 2/3 不可见——终审教训）
@@ -83,11 +83,11 @@ export class JuiceFX {
     scene.add(this._points);
     this._cursor = 0;           // 环形分配
 
-    // ---- 碰撞环池（升级版：闪光芯 + 外环两段淡出） ----
+    // ---- 碰撞环池（精密仪器级接触波纹：闪光芯 + 紧凑外环淡出） ----
     this._rings = [];
     this._ringPool = [];
-    this._ringGeo = new THREE.RingGeometry(0.42, 0.5, 48);
-    this._flashGeo = new THREE.CircleGeometry(0.16, 32);
+    this._ringGeo = new THREE.RingGeometry(0.15, 0.182, 48);
+    this._flashGeo = new THREE.CircleGeometry(0.075, 32);
   }
 
   setShake(on) {
@@ -167,15 +167,16 @@ export class JuiceFX {
     if (this.trauma > 0) this.trauma = Math.max(0, this.trauma - 1.4 * dt);
   }
 
-  // 淡出写回：基色 × f^fadeExp（加法混合下平滑熄灭；每粒子存自己的衰减指数）
+  // 淡出写回：NormalBlending 下向暖白背景色 (0.957, 0.953, 0.933) 平滑消融，杜绝暗色残点
   _fadeWrite() {
     const base = this._baseCol, col = this._pcol;
+    const bgR = 0.957, bgG = 0.953, bgB = 0.933;
     for (let i = 0; i < P_MAX; i++) {
-      if (this._age[i] < 0) { col[i * 3] = 0; col[i * 3 + 1] = 0; col[i * 3 + 2] = 0; continue; }
+      if (this._age[i] < 0) { col[i * 3] = bgR; col[i * 3 + 1] = bgG; col[i * 3 + 2] = bgB; continue; }
       const f = Math.pow(1 - this._age[i] / this._life[i], this._fadeExp[i]);
-      col[i * 3] = base[i * 3] * f;
-      col[i * 3 + 1] = base[i * 3 + 1] * f;
-      col[i * 3 + 2] = base[i * 3 + 2] * f;
+      col[i * 3] = base[i * 3] * f + bgR * (1 - f);
+      col[i * 3 + 1] = base[i * 3 + 1] * f + bgG * (1 - f);
+      col[i * 3 + 2] = base[i * 3 + 2] * f + bgB * (1 - f);
     }
     this._pgeo.attributes.color.needsUpdate = true;
   }
@@ -215,8 +216,8 @@ export class JuiceFX {
     if (REDUCED_MOTION) return;
     let grp = this._ringPool.pop();
     if (!grp) {
-      const ring = new THREE.Mesh(this._ringGeo, new THREE.MeshBasicMaterial({ color: 0xd9a441, transparent: true, opacity: 0.78, side: THREE.DoubleSide, depthWrite: false }));
-      const flash = new THREE.Mesh(this._flashGeo, new THREE.MeshBasicMaterial({ color: 0xfff3d0, transparent: true, opacity: 0.95, side: THREE.DoubleSide, depthWrite: false }));
+      const ring = new THREE.Mesh(this._ringGeo, new THREE.MeshBasicMaterial({ color: 0x1d4ed8, transparent: true, opacity: 0.82, side: THREE.DoubleSide, depthWrite: false }));
+      const flash = new THREE.Mesh(this._flashGeo, new THREE.MeshBasicMaterial({ color: 0xea580c, transparent: true, opacity: 0.72, side: THREE.DoubleSide, depthWrite: false }));
       grp = { ring, flash };
     }
     grp.ring.position.set(pos[0], pos[1] + 0.015, pos[2]);
@@ -261,15 +262,15 @@ export class JuiceFX {
         this._rings.splice(i, 1);
         continue;
       }
-      // 外环 cubic-out 扩张（FX-501：终径随冲击放大）+ 淡出（峰值已按 strength 降）
-      const k = Math.min(1, age / 0.7);
+      // 外环 cubic-out 紧凑扩张（贴合刚体接触尺度，不遮挡全场）+ 平滑淡出
+      const k = Math.min(1, age / 0.62);
       const ease = 1 - Math.pow(1 - k, 3);
-      g.ring.scale.setScalar((0.25 + ease * (0.9 + g.strength * 1.3)) * (0.6 + g.strength * 0.8));
-      g.ring.material.opacity = (0.78 * (0.55 + 0.45 * Math.min(1, g.strength))) * (1 - k);
-      // 闪光芯 150ms 快闪
-      const fk = Math.min(1, age / 0.15);
-      g.flash.material.opacity = 0.95 * (1 - fk) * (1 - fk);
-      g.flash.scale.setScalar((0.4 + g.strength * 0.8) * (1 + fk * 1.2));
+      g.ring.scale.setScalar(0.45 + ease * (0.68 + Math.min(1, g.strength) * 0.52));
+      g.ring.material.opacity = (0.64 * (0.55 + 0.45 * Math.min(1, g.strength))) * (1 - k);
+      // 闪光芯 140ms 快闪
+      const fk = Math.min(1, age / 0.14);
+      g.flash.material.opacity = 0.78 * (1 - fk) * (1 - fk);
+      g.flash.scale.setScalar(0.55 + Math.min(1, g.strength) * 0.45 + fk * 0.55);
     }
   }
 

@@ -89,13 +89,16 @@ test('A2a atwood 代入行 a 与 explainAtwood 理论值一致（同源铁律）
 });
 test('A2a 弹簧代入行 T=2π√(m/k) 数值正确', () => {
   const doc = mk({ entities: [
+    { id: 'g', type: 'ground', physics: { body: 'fixed', friction:0 }, transform: { pos: [0,-.05,0] }, params: { sx:4, sy:.10, sz:1 } },
     { id: 'w', type: 'box', physics: { body: 'fixed' }, transform: { pos: [-1, 0.15, 0] }, params: { sx: 0.2, sy: 0.2, sz: 0.2 } },
-    { id: 'b', type: 'sphere', physics: { body: 'dynamic', mass: 1 }, transform: { pos: [0.5, 0.15, 0] }, params: { radius: 0.15 } },
+    { id: 'b', type: 'sphere', physics: { body: 'dynamic', mass: 1, friction:0 }, transform: { pos: [0.5, 0.15, 0] }, params: { radius: 0.15 } },
     { id: 's', type: 'spring', params: { stiffness: 20, restLength: 0.9, damping: 0 }, attach: ['w', 'b'] },
   ] });
   const sub = substitutionLine({}, doc, 'contact');
   const T = 2 * Math.PI * Math.sqrt(1 / 20);
   assert.ok(sub.includes(T.toFixed(2)), sub);
+  assert.equal(substitutionLine({}, {...doc,entities:doc.entities.filter(e=>e.id!=='g')}, 'contact'),null,
+    '没有水平支撑的弹簧实物不得冒用经核验的单轴周期');
 });
 test('A2a 抛体 highest 代入行含 h=vy²/2g 真值', () => {
   const vy = 20;
@@ -176,11 +179,13 @@ test('A3 sinkFloat：浸没+曾竖直运动+vy≈0 → true', () => {
 });
 
 // ---------- A4 节奏表 ----------
-test('A4 节奏表：contact/ground 定格、highest 慢放、end 最长、未知 moment 回退不炸', () => {
+test('A4 节奏表：contact/ground/highest 定格、lowest 慢放、未知时机安全回退', () => {
   assert.equal(TEACH_PACE.contact.pause, true);
   assert.equal(TEACH_PACE.ground.pause, true);
-  assert.equal(TEACH_PACE.highest.pause, false);
-  assert.equal(TEACH_PACE.highest.slow, 0.25);
+  assert.equal(TEACH_PACE.highest.pause, true);
+  assert.equal(TEACH_PACE.highest.slow, 0);
+  assert.equal(TEACH_PACE.lowest.slow,.25);
+  assert.equal(TEACH_PACE.lowest.pause,false);
   assert.ok(TEACH_PACE.end.hold >= 5000);
   assert.ok(paceFor('release').hold > 0);
   assert.ok(paceFor('不存在的时机').hold > 0);   // 回退策略
